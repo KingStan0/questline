@@ -19,9 +19,10 @@ function quit() {
 
 <template>
   <div class="error-screen">
+    <div class="drag-strip" aria-hidden="true"></div>
+
     <div class="error-card">
-      <span class="error-icon"><Icon name="alert" :size="26" /></span>
-      <span class="eyebrow">Startup problem</span>
+      <span class="error-icon"><Icon name="alert" :size="22" /></span>
       <h1>Questline could not start</h1>
       <p class="error-message">{{ state.fatalError || 'An unknown error interrupted startup.' }}</p>
 
@@ -36,7 +37,7 @@ function quit() {
 
       <div class="error-actions">
         <button class="btn btn-primary" type="button" :disabled="retrying" @click="retry">
-          <Icon name="refresh" :size="15" :class="{ spin: retrying }" />
+          <Icon name="refresh" :size="14" :class="{ spin: retrying }" />
           {{ retrying ? 'Retrying...' : 'Try again' }}
         </button>
         <button class="btn btn-secondary" type="button" @click="quit">Close app</button>
@@ -53,96 +54,99 @@ function quit() {
   display: grid;
   place-items: center;
   padding: 30px;
-  background:
-    radial-gradient(620px 420px at 50% 22%, rgba(255, 99, 116, 0.1), transparent 70%),
-    var(--bg);
+  background: var(--base);
+}
+
+.drag-strip {
+  position: fixed;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 2;
+  height: 40px;
+  -webkit-app-region: drag;
 }
 
 .error-card {
-  position: relative;
-  width: min(520px, 100%);
-  padding: 30px;
-  border: 1px solid rgba(255, 99, 116, 0.2);
-  border-radius: 22px;
-  background:
-    linear-gradient(145deg, rgba(255, 255, 255, 0.035), transparent 45%),
-    var(--panel-solid);
-  box-shadow: var(--shadow);
+  width: min(460px, 100%);
+  padding: 24px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
+  background: var(--mantle);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.45);
 }
 
 .error-icon {
   display: grid;
-  width: 54px;
-  height: 54px;
-  margin-bottom: 18px;
+  width: 42px;
+  height: 42px;
+  margin-bottom: 14px;
   place-items: center;
-  border: 1px solid rgba(255, 99, 116, 0.22);
-  border-radius: 16px;
+  border-radius: var(--radius-md);
   color: var(--red);
   background: var(--red-soft);
 }
 
 .error-card h1 {
-  margin-top: 8px;
-  font-size: 25px;
-  font-weight: 720;
-  letter-spacing: -0.04em;
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
 }
 
 .error-message {
-  padding: 13px;
-  margin-top: 14px;
-  border: 1px solid var(--line);
-  border-radius: 11px;
+  padding: 10px 12px;
+  margin-top: 12px;
+  border-radius: var(--radius-sm);
   color: var(--text-soft);
-  background: var(--bg-soft);
+  background: var(--crust);
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.6;
+  font-size: 11.5px;
+  line-height: 1.55;
   word-break: break-word;
 }
 
 .error-hints {
-  margin-top: 18px;
+  margin-top: 16px;
 }
 
 .error-hints strong {
-  color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
+  color: var(--overlay1);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
 }
 
 .error-hints ul {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  margin-top: 8px;
+  gap: 4px;
+  margin-top: 7px;
 }
 
 .error-hints li {
   position: relative;
-  padding-left: 14px;
+  padding-left: 12px;
   color: var(--text-muted);
-  font-size: 12.5px;
-  line-height: 1.55;
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 
 .error-hints li::before {
   content: "";
   position: absolute;
   top: 7px;
-  left: 2px;
+  left: 1px;
   width: 3px;
   height: 3px;
-  border-radius: 99px;
-  background: var(--text-faint);
+  border-radius: 999px;
+  background: var(--overlay0);
 }
 
 .error-actions {
   display: flex;
   gap: 8px;
-  margin-top: 24px;
+  margin-top: 20px;
 }
 </style>

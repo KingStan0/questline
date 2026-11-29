@@ -26,20 +26,9 @@ import {
   sessionKeyFor,
 } from './utils'
 
-const SUGGESTION_IDS = [
-  '1402418703554842694', // Fortnite
-  '700136079562375258', // VALORANT
-  '356875221078245376', // Overwatch
-  '542075586886107149', // Apex Legends
-  '762434991303950386', // Genshin Impact
-  '363445589247131668', // ROBLOX
-  '1158877933042143272', // Counter-Strike 2
-  '356877880938070016', // Rocket League
-  '1121201675240210523', // Honkai: Star Rail
-  '1402418440685486130', // Among Us
-]
-
 const MAX_LOGS = 300
+const MAX_TOASTS = 4
+const IDLE_CLOCK_INTERVAL = 30_000
 export const SEARCH_RESULT_LIMIT = 24
 
 interface SearchEntry {
@@ -55,7 +44,7 @@ interface AppState {
   bootStep: string
   fatalError: string
   page: Page
-  games: Game[]
+  gameCount: number
   source: string
   updatedAt: string | null
   library: string[]
@@ -66,7 +55,7 @@ interface AppState {
   query: string
   results: Game[]
   searchOpen: boolean
-  searchBusy: boolean
+  searchFocusToken: number
   logs: LogEntry[]
   settings: Settings
   appInfo: AppInfo | null
@@ -85,7 +74,6 @@ const defaultSettings: Settings = {
   gamesDirectory: '',
   stopGamesOnQuit: false,
   autoRefresh: true,
-  theme: 'dark',
 }
 
 export const state = reactive<AppState>({
@@ -94,7 +82,7 @@ export const state = reactive<AppState>({
   bootStep: 'Starting Questline...',
   fatalError: '',
   page: 'board',
-  games: [],
+  gameCount: 0,
   source: '',
   updatedAt: null,
   library: [],
@@ -105,7 +93,7 @@ export const state = reactive<AppState>({
   query: '',
   results: [],
   searchOpen: false,
-  searchBusy: false,
+  searchFocusToken: 0,
   logs: [],
   settings: { ...defaultSettings },
   appInfo: null,
@@ -123,17 +111,20 @@ export const state = reactive<AppState>({
 let gameIndex = shallowRef<Map<string, Game>>(new Map())
 let searchIndex: SearchEntry[] = []
 let searchTimer: ReturnType<typeof setTimeout> | null = null
-let pendingSearchGeneration = 0
-let searchGeneration = 0
 let persistTimer: ReturnType<typeof setTimeout> | null = null
-let saveChain: Promise<void> = Promise.resolve()
+let saveChain: Promise<boolean> = Promise.resolve(true)
 let initialized = false
-let themeListenerAttached = false
 let clockStarted = false
+let lastClockUpdate = 0
+let discordCheckInFlight = false
 let eventUnsubscribe: (() => void) | null = null
 let toastSequence = 0
-let inspectGeneration = 0
 let lastSessionPoll = 0
+let inspectPromise: Promise<void> | null = null
+let inspectPending = false
+let sessionPromise: Promise<void> | null = null
+let sessionPending = false
+let sessionRevision = 0
 
 export const selectedGame = computed(() => {
   if (!state.selectedId) return null
@@ -143,15 +134,6 @@ export const selectedGame = computed(() => {
 export const libraryGames = computed(() =>
   state.library.map((id) => gameIndex.value.get(id)).filter((game): game is Game => Boolean(game)),
 )
-
-export const suggestedGames = computed(() => {
-  const result: Game[] = []
-  for (const id of SUGGESTION_IDS) {
-    const game = gameIndex.value.get(id)
-    if (game) result.push(game)
-  }
-  return result.slice(0, 6)
-})
 
 export const runningCount = computed(() => state.sessions.length)
 
@@ -189,27 +171,6 @@ export function libraryGameFor(gameId: string): Game | null {
 
 export function setPage(page: Page) {
   state.page = page
-}
-
-function applyTheme() {
-  const theme = state.settings.theme
-  const resolved =
-    theme === 'system'
-      ? window.matchMedia('(prefers-color-scheme: dark)').matches
-        ? 'dark'
-        : 'light'
-      : theme
-  document.documentElement.dataset.theme = resolved
-  document.documentElement.style.colorScheme = resolved
-
-  if (!themeListenerAttached) {
-    themeListenerAttached = true
-    window
-      .matchMedia('(prefers-color-scheme: dark)')
-      .addEventListener('change', () => {
-        if (state.settings.theme === 'system') applyTheme()
-      })
-  }
 }
 
 function normalizeSearchText(value: string): string {
@@ -285,43 +246,42 @@ function buildSearchIndex(games: Game[]) {
   }))
 }
 
+function cancelSearchTimer() {
+  if (!searchTimer) return
+  clearTimeout(searchTimer)
+  searchTimer = null
+}
+
 export function setQuery(value: string, immediate = false) {
   state.query = value
   state.searchOpen = true
 
-  if (searchTimer) clearTimeout(searchTimer)
-  const generation = ++searchGeneration
-  pendingSearchGeneration = generation
-  const run = () => runSearch(value, generation)
+  cancelSearchTimer()
 
   if (immediate) {
-    searchTimer = null
-    run()
+    runSearch(value)
   } else {
     searchTimer = setTimeout(() => {
       searchTimer = null
-      run()
+      runSearch(value)
     }, 90)
   }
 }
 
 export function flushSearch(): boolean {
   if (!searchTimer) return false
-  clearTimeout(searchTimer)
-  searchTimer = null
-  runSearch(state.query, pendingSearchGeneration)
+  cancelSearchTimer()
+  runSearch(state.query)
   return true
 }
 
-function runSearch(rawQuery: string, generation: number) {
+function runSearch(rawQuery: string) {
   const query = normalizeSearchText(rawQuery)
   if (!query) {
     state.results = []
-    state.searchBusy = false
     return
   }
 
-  state.searchBusy = true
   const tokens = query.split(' ').filter(Boolean)
   const scored: Array<{ game: Game; score: number }> = []
 
@@ -335,22 +295,26 @@ function runSearch(rawQuery: string, generation: number) {
     return a.game.name.localeCompare(b.game.name)
   })
 
-  if (generation === searchGeneration) {
-    state.results = scored.slice(0, SEARCH_RESULT_LIMIT).map((row) => row.game)
-    state.searchBusy = false
-  }
+  state.results = scored.slice(0, SEARCH_RESULT_LIMIT).map((row) => row.game)
 }
 
 export function openSearch() {
+  // The palette is only meaningful once the catalog is loaded; ignore the
+  // shortcut while the boot or error screen owns the window.
+  if (!state.ready) return
   state.searchOpen = true
+  state.searchFocusToken += 1
 }
 
 export function closeSearch() {
+  cancelSearchTimer()
   state.searchOpen = false
+  state.query = ''
+  state.results = []
 }
 
 function resetGameData(data: GameData) {
-  state.games = data.games
+  state.gameCount = data.games.length
   state.source = data.source
   state.updatedAt = data.updatedAt
   gameIndex.value = new Map(data.games.map((game) => [game.id, game]))
@@ -358,29 +322,46 @@ function resetGameData(data: GameData) {
   if (state.selectedId && !gameIndex.value.has(state.selectedId)) {
     state.selectedId = state.library.find((id) => gameIndex.value.has(id)) || null
   }
+  if (state.searchOpen && state.query) runSearch(state.query)
 }
 
 function sanitiseLogs(logs: LogEntry[]): LogEntry[] {
   if (!Array.isArray(logs)) return []
   return logs
-    .filter(
-      (entry) =>
-        entry &&
-        typeof entry.message === 'string' &&
-        ['info', 'success', 'warning', 'error'].includes(entry.type),
-    )
+    .filter((entry) => {
+      if (!entry || typeof entry.message !== 'string') return false
+      if (!['info', 'success', 'warning', 'error'].includes(entry.type)) return false
+      return Number.isFinite(new Date(entry.timestamp).getTime())
+    })
     .slice(0, MAX_LOGS)
+    .map((entry, index) => ({
+      id:
+        typeof entry.id === 'string' && entry.id
+          ? entry.id
+          : `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 8)}`,
+      type: entry.type,
+      message: entry.message.slice(0, 2000),
+      timestamp: new Date(entry.timestamp).toISOString(),
+      gameId: typeof entry.gameId === 'string' ? entry.gameId : undefined,
+    }))
 }
 
 function applyStoredState(stored: StoredState) {
   if (!stored) return
   if (stored.settings) {
     state.settings = {
-      ...defaultSettings,
-      ...stored.settings,
-      theme: ['dark', 'light', 'system'].includes(stored.settings.theme)
-        ? stored.settings.theme
-        : 'dark',
+      gamesDirectory:
+        typeof stored.settings.gamesDirectory === 'string'
+          ? stored.settings.gamesDirectory
+          : defaultSettings.gamesDirectory,
+      stopGamesOnQuit:
+        typeof stored.settings.stopGamesOnQuit === 'boolean'
+          ? stored.settings.stopGamesOnQuit
+          : defaultSettings.stopGamesOnQuit,
+      autoRefresh:
+        typeof stored.settings.autoRefresh === 'boolean'
+          ? stored.settings.autoRefresh
+          : defaultSettings.autoRefresh,
     }
   }
   if (Array.isArray(stored.library)) {
@@ -399,7 +380,6 @@ export async function initialize(force = false) {
   state.bootStep = 'Reading your library...'
 
   startClock()
-  attachTheme()
   attachRunnerEvents()
 
   try {
@@ -411,7 +391,6 @@ export async function initialize(force = false) {
 
     state.bootStep = 'Indexing Discord games...'
     applyStoredState(storedResult)
-    applyTheme()
     resetGameData(dataResult)
 
     const firstAvailable = state.library.find((id) => gameIndex.value.has(id)) || null
@@ -434,7 +413,8 @@ export async function initialize(force = false) {
     state.ready = true
     state.booting = false
 
-    const age = dataResult.updatedAt ? Date.now() - new Date(dataResult.updatedAt).getTime() : Infinity
+    const updated = dataResult.updatedAt ? new Date(dataResult.updatedAt).getTime() : NaN
+    const age = Number.isFinite(updated) ? Date.now() - updated : Infinity
     if (state.settings.autoRefresh && (!dataResult.cached || age > 12 * 60 * 60 * 1000)) {
       setTimeout(() => void refreshGames(false), 800)
     }
@@ -450,20 +430,38 @@ export async function initialize(force = false) {
 function startClock() {
   if (clockStarted) return
   clockStarted = true
+
   window.setInterval(() => {
-    state.now = Date.now()
-    if (Date.now() - state.discordCheckedAt > 20_000) {
+    const now = Date.now()
+    const visible = document.visibilityState !== 'hidden'
+    const clockDue =
+      state.sessions.length > 0 || now - lastClockUpdate >= IDLE_CLOCK_INTERVAL
+
+    // Do not repaint running timers while the window is hidden.
+    if (clockDue && visible) {
+      state.now = now
+      lastClockUpdate = now
+    }
+
+    if (!visible) return
+
+    if (now - state.discordCheckedAt > 20_000) {
       void refreshDiscordStatus()
     }
-    if (state.sessions.length && Date.now() - lastSessionPoll > 15_000) {
-      lastSessionPoll = Date.now()
+    if (state.sessions.length && now - lastSessionPoll > 15_000) {
+      lastSessionPoll = now
       void refreshSessions(true)
     }
   }, 1000)
-}
 
-function attachTheme() {
-  applyTheme()
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') return
+    lastClockUpdate = 0
+    lastSessionPoll = 0
+    state.now = Date.now()
+    void refreshDiscordStatus()
+    if (state.sessions.length) void refreshSessions(true)
+  })
 }
 
 function attachRunnerEvents() {
@@ -478,6 +476,7 @@ async function handleRunnerEvent(event: RunnerEvent) {
     const before = state.sessions.length
     state.sessions = state.sessions.filter((session) => session.key !== event.session.key)
     if (before !== state.sessions.length) {
+      sessionRevision++
       addLog('info', `${event.session.gameName || 'Game'} session ended.`, event.session.gameId)
       pushToast('info', 'Session ended', `${event.session.gameName || 'The game'} is no longer running.`)
     }
@@ -488,10 +487,37 @@ async function handleRunnerEvent(event: RunnerEvent) {
   }
 }
 
-async function refreshSessions(silent = false) {
+function refreshSessions(silent = false): Promise<void> {
+  // Coalesce overlapping polls (actions, the clock, and the runner events can
+  // all ask at once) into a single in-flight request plus one trailing rerun.
+  if (sessionPromise) {
+    sessionPending = true
+    return sessionPromise
+  }
+
+  const run = (async () => {
+    try {
+      do {
+        sessionPending = false
+        await runSessionRefresh(silent)
+      } while (sessionPending)
+    } finally {
+      sessionPromise = null
+    }
+  })()
+
+  sessionPromise = run
+  return run
+}
+
+async function runSessionRefresh(silent: boolean) {
   lastSessionPoll = Date.now()
+  const revision = sessionRevision
   try {
     const sessions = await window.questline.listRunning()
+    // A local launch/stop happened while this poll was in flight. Keep the
+    // optimistic renderer state instead of letting the older result win.
+    if (revision !== sessionRevision) return
     state.sessions = sessions.map((session) => ({
       ...session,
       gameName: session.gameName || gameIndex.value.get(session.gameId)?.name || null,
@@ -503,28 +529,53 @@ async function refreshSessions(silent = false) {
   }
 }
 
-async function inspectLibrary() {
+function inspectLibrary(): Promise<void> {
+  if (inspectPromise) {
+    inspectPending = true
+    return inspectPromise
+  }
+
+  state.inspecting = true
+  const run = (async () => {
+    try {
+      do {
+        inspectPending = false
+        await runInspect()
+      } while (inspectPending)
+    } finally {
+      inspectPromise = null
+      state.inspecting = false
+    }
+  })()
+
+  inspectPromise = run
+  return run
+}
+
+async function runInspect() {
   const games = libraryGames.value
     .map((game) => ({ game, executables: availableExecutables(game) }))
     .filter((entry) => entry.executables.length > 0)
+
   if (!games.length) {
     state.inspect = {}
-    state.inspecting = false
     return
   }
 
-  const generation = ++inspectGeneration
-  state.inspecting = true
   try {
     const result = await window.questline.inspectGames({
       games: games.map(({ game, executables }) => ({ gameId: game.id, executables })),
     })
-    if (generation !== inspectGeneration) return
-    state.inspect = { ...state.inspect, ...result }
+
+    const allowed = new Set(libraryGames.value.map((game) => game.id))
+    const fresh = Object.fromEntries(
+      Object.entries(result).filter(([gameId]) => allowed.has(gameId)),
+    )
+    // Replace rather than merge so executable rows removed by a catalog
+    // refresh do not linger in the panel.
+    state.inspect = fresh
   } catch (error) {
     console.error('Could not inspect game files:', error)
-  } finally {
-    if (generation === inspectGeneration) state.inspecting = false
   }
 }
 
@@ -534,9 +585,7 @@ export function addToLibrary(game: Game) {
     addLog('info', `Added ${game.name} to the library.`, game.id)
   }
   state.selectedId = game.id
-  state.searchOpen = false
-  state.query = ''
-  state.results = []
+  closeSearch()
   schedulePersist()
   void inspectLibrary()
   void refreshSessions(true)
@@ -547,9 +596,13 @@ export function removeFromLibrary(game: Game) {
     pushToast('warning', 'Game is active', 'Stop the session before removing it from your library.')
     return
   }
+  if (state.busyKey) {
+    pushToast('info', 'Please wait', 'A session action is still running.')
+    return
+  }
   state.library = state.library.filter((id) => id !== game.id)
   if (state.selectedId === game.id) {
-    state.selectedId = state.library[0] || null
+    state.selectedId = state.library.find((id) => gameIndex.value.has(id)) || null
   }
   if (state.rpc.connected && state.rpc.appId === game.id) {
     void disconnectRpc()
@@ -557,6 +610,7 @@ export function removeFromLibrary(game: Game) {
   delete state.inspect[game.id]
   addLog('info', `Removed ${game.name} from the library.`, game.id)
   schedulePersist()
+  void inspectLibrary()
 }
 
 export function selectGame(gameId: string) {
@@ -567,7 +621,7 @@ function addLog(type: LogType, message: string, gameId?: string) {
   state.logs.unshift({
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     type,
-    message,
+    message: message.slice(0, 2000),
     timestamp: new Date().toISOString(),
     gameId,
   })
@@ -588,6 +642,9 @@ export function pushToast(
 ) {
   const id = ++toastSequence
   state.toasts.push({ id, type, title, message })
+  if (state.toasts.length > MAX_TOASTS) {
+    state.toasts.splice(0, state.toasts.length - MAX_TOASTS)
+  }
   window.setTimeout(() => dismissToast(id), duration)
 }
 
@@ -603,7 +660,7 @@ function schedulePersist() {
   }, 500)
 }
 
-function persistNow(): Promise<void> {
+function persistNow(): Promise<boolean> {
   if (persistTimer) {
     clearTimeout(persistTimer)
     persistTimer = null
@@ -616,17 +673,34 @@ function persistNow(): Promise<void> {
   }
 
   saveChain = saveChain
-    .catch(() => undefined)
+    .catch(() => false)
     .then(() => window.questline.saveState(snapshot))
-    .then(() => undefined)
+    .then((saved) => {
+      // Main normalises the games path; adopt the canonical value only when the
+      // renderer has not changed it while this save was in flight.
+      const savedDirectory = saved?.settings?.gamesDirectory
+      if (
+        typeof savedDirectory === 'string' &&
+        state.settings.gamesDirectory === snapshot.settings.gamesDirectory
+      ) {
+        state.settings.gamesDirectory = savedDirectory
+      }
+      return true
+    })
     .catch((error) => {
       console.error('Could not save state:', error)
+      return false
     })
 
   return saveChain
 }
 
 export async function startGame(game: Game, executable?: GameExecutable) {
+  if (state.busyKey) {
+    pushToast('info', 'Please wait', 'Another session action is still running.')
+    return
+  }
+
   const target = executable || preferredExecutable(game)
   if (!target || !isUsableExecutable(target) || !isExecutableForCurrentPlatform(target)) {
     pushToast('error', 'No executable', `${game.name} has no usable executable registered.`)
@@ -665,6 +739,7 @@ export async function startGame(game: Game, executable?: GameExecutable) {
 
     const existing = state.sessions.filter((row) => row.key !== session.key)
     state.sessions = [...existing, { ...session, gameName: game.name }]
+    sessionRevision++
     addLog('success', `${game.name} is now running.`, game.id)
     pushToast(
       'success',
@@ -689,6 +764,11 @@ interface StopTarget {
 }
 
 async function stopTarget(target: StopTarget, kind: 'game' | 'session') {
+  if (state.busyKey) {
+    pushToast('info', 'Please wait', 'Another session action is still running.')
+    return
+  }
+
   state.busyKey = target.key
   try {
     const result = await window.questline.stopGame({
@@ -697,6 +777,7 @@ async function stopTarget(target: StopTarget, kind: 'game' | 'session') {
     })
     if (result.stopped > 0) {
       state.sessions = state.sessions.filter((session) => session.key !== target.key)
+      sessionRevision++
       addLog('info', `Stopped ${target.name}.`, target.gameId)
       pushToast('success', 'Session stopped', `${target.name} is no longer visible to Discord.`)
     } else {
@@ -748,6 +829,10 @@ export async function stopSession(session: Session) {
 }
 
 export async function stopAllSessions() {
+  if (state.busyKey) {
+    pushToast('info', 'Please wait', 'Another session action is still running.')
+    return
+  }
   if (!state.sessions.length) {
     pushToast('info', 'No active sessions', 'There is nothing running right now.')
     return
@@ -817,20 +902,37 @@ export async function refreshGames(manual = true) {
 }
 
 async function refreshDiscordStatus() {
+  if (discordCheckInFlight) return
+  discordCheckInFlight = true
   try {
-    const status = await window.questline.getDiscordStatus()
-    state.discordOnline = status.online
+    const [status, rpc] = await Promise.allSettled([
+      window.questline.getDiscordStatus(),
+      window.questline.rpcStatus(),
+    ])
+
+    state.discordOnline = status.status === 'fulfilled' ? status.value.online : false
     state.discordCheckedAt = Date.now()
+
+    // Keep the Rich Presence status honest when Discord closes its IPC socket
+    // on its own; otherwise the panel can claim a connection that is gone.
+    if (rpc.status === 'fulfilled' && !state.rpcBusy) {
+      state.rpc = rpc.value
+    }
   } catch {
     state.discordOnline = false
     state.discordCheckedAt = Date.now()
+  } finally {
+    discordCheckInFlight = false
   }
 }
 
 export async function updateSetting<K extends keyof Settings>(key: K, value: Settings[K]) {
+  const previous = state.settings[key]
   state.settings[key] = value
-  if (key === 'theme') applyTheme()
-  await persistNow()
+  if (await persistNow()) return
+
+  state.settings[key] = previous
+  pushToast('error', 'Could not save setting', 'The change was not saved. Try again.')
 }
 
 export async function chooseGamesFolder() {
@@ -842,12 +944,20 @@ export async function chooseGamesFolder() {
     )
     return
   }
+  if (state.busyKey) {
+    pushToast('info', 'Please wait', 'A session action is still running.')
+    return
+  }
   try {
     const directory = await window.questline.pickFolder()
     if (!directory) return
     const previous = state.settings.gamesDirectory
     state.settings.gamesDirectory = directory
-    await persistNow()
+    if (!(await persistNow())) {
+      state.settings.gamesDirectory = previous
+      pushToast('error', 'Could not change folder', 'Questline could not use that folder.')
+      return
+    }
     addLog('info', `Games folder changed to ${directory}.`)
     if (previous) {
       state.inspect = {}

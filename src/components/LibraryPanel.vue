@@ -1,165 +1,134 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import GameArt from './GameArt.vue'
 import Icon from './Icon.vue'
 import {
-  addToLibrary,
   gameIsRunning,
-  gameSession,
   libraryGames,
-  openGamesFolder,
-  pushToast,
+  openSearch,
   removeFromLibrary,
   selectGame,
   state,
-  suggestedGames,
 } from '@/store'
-import type { Game } from '@/types'
-import { classNames, elapsedFormat, formatNumber } from '@/utils'
+import { classNames } from '@/utils'
 
 const games = libraryGames
+const filter = ref('')
 
-const selectedId = computed(() => state.selectedId)
+const visibleGames = computed(() => {
+  const query = filter.value.trim().toLowerCase()
+  if (!query) return games.value
 
-function focusSearch() {
-  window.dispatchEvent(new CustomEvent('questline:focus-search'))
-  document.querySelector('.search-wrap')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-}
+  return games.value.filter(
+    (game) =>
+      game.name.toLowerCase().includes(query) ||
+      game.id.includes(query) ||
+      game.aliases.some((alias) => alias.toLowerCase().includes(query)),
+  )
+})
 
-function choose(game: Game) {
-  addToLibrary(game)
-}
+const rows = computed(() =>
+  visibleGames.value.map((game) => {
+    const running = gameIsRunning(game.id)
+    const inspect = state.inspect[game.id]
+    const ready = Boolean(inspect && Object.values(inspect).some((entry) => entry.installed))
 
-function isRunning(game: Game) {
-  return gameIsRunning(game.id)
-}
-
-function statusLabel(game: Game) {
-  if (isRunning(game)) {
-    const session = gameSession(game.id)
-    return session ? elapsedFormat(session.startedAt, state.now) : 'Live'
-  }
-  const rows = state.inspect[game.id]
-  if (rows && Object.values(rows).some((entry) => entry.installed)) return 'Ready'
-  return 'New'
-}
-
-function executableCount(game: Game) {
-  return game.executables.filter((exe) => exe.os === 'win32').length || game.executables.length
-}
-
-async function remove(game: Game) {
-  if (isRunning(game)) {
-    pushToast('warning', 'Session is running', 'Stop the game before removing it.')
-    return
-  }
-  removeFromLibrary(game)
-}
+    return {
+      game,
+      running,
+      ready,
+      status: running ? 'Live' : ready ? 'Ready' : 'Not set up',
+    }
+  }),
+)
 </script>
 
 <template>
   <section class="panel library-panel">
-    <div class="panel-head">
-      <div class="panel-title">
-        Your library
-        <span class="count">{{ games.length }}</span>
-        <span v-if="state.inspecting" class="inspecting"><Icon name="refresh" :size="11" class="spin" /></span>
+    <header class="library-head">
+      <div class="library-title">
+        <span>Library</span>
+        <span class="count">
+          {{ filter ? `${visibleGames.length}/${games.length}` : games.length }}
+        </span>
+        <Icon v-if="state.inspecting" name="refresh" :size="11" class="spin inspecting" />
       </div>
-      <div class="head-actions">
-        <button class="icon-btn" type="button" title="Open games folder" @click="openGamesFolder">
-          <Icon name="folder" :size="15" />
-        </button>
-        <button class="btn btn-secondary btn-sm" type="button" @click="focusSearch">
-          <Icon name="plus" :size="13" />
-          Add game
-        </button>
-      </div>
+    </header>
+
+    <div v-if="games.length && (games.length > 4 || filter)" class="library-filter">
+      <Icon name="search" :size="12" />
+      <input
+        v-model="filter"
+        type="text"
+        placeholder="Filter library"
+        aria-label="Filter library"
+        spellcheck="false"
+        @keydown.esc="filter = ''"
+      />
+      <button
+        v-if="filter"
+        class="filter-clear"
+        type="button"
+        title="Clear filter"
+        aria-label="Clear filter"
+        @click="filter = ''"
+      >
+        <Icon name="x" :size="11" />
+      </button>
     </div>
 
     <div v-if="games.length" class="library-list scroll-area">
       <div
-        v-for="game in games"
-        :key="game.id"
-        :class="classNames('game-row', selectedId === game.id && 'selected')"
-        role="button"
-        tabindex="0"
-        @click="selectGame(game.id)"
-        @keydown.enter="selectGame(game.id)"
-        @keydown.space.prevent="selectGame(game.id)"
+        v-for="row in rows"
+        :key="row.game.id"
+        :class="classNames('game-row', state.selectedId === row.game.id && 'selected')"
+        @click="selectGame(row.game.id)"
       >
-        <GameArt :game="game" :size="46" :radius="13" />
-        <div class="row-copy">
-          <div class="row-title">
-            <span class="truncate">{{ game.name }}</span>
-            <Icon name="verified" :size="13" class="verified" />
-          </div>
-          <div class="row-meta">
-            <span class="mono">{{ game.id }}</span>
-            <span class="meta-dot"></span>
-            <span>{{ executableCount(game) }} exe{{ executableCount(game) === 1 ? '' : 's' }}</span>
-            <span v-if="game.aliases.length" class="meta-dot"></span>
-            <span v-if="game.aliases.length" class="truncate alias">{{ game.aliases[0] }}</span>
-          </div>
-        </div>
-        <div class="row-status">
-          <span :class="classNames('row-state', isRunning(game) ? 'live' : 'ready')">
-            <span v-if="isRunning(game)" class="dot pulse"></span>
-            <span v-else class="state-dot"></span>
-            {{ statusLabel(game) }}
-          </span>
-          <button
-            class="remove-button"
-            type="button"
-            title="Remove from library"
-            @click.stop="remove(game)"
+        <button
+          class="game-select"
+          type="button"
+          :aria-current="state.selectedId === row.game.id ? 'true' : undefined"
+        >
+          <GameArt :game="row.game" :size="34" :radius="7" />
+
+          <span class="row-name truncate">{{ row.game.name }}</span>
+
+          <span
+            :class="classNames('row-state', row.running ? 'live' : row.ready ? 'ready' : '')"
           >
-            <Icon name="x" :size="13" />
-          </button>
-          <Icon name="chevron" :size="14" class="row-chevron" />
-        </div>
+            <span v-if="row.running" class="dot pulse"></span>
+            {{ row.status }}
+          </span>
+        </button>
+
+        <button
+          class="remove-button"
+          type="button"
+          title="Remove from library"
+          aria-label="Remove from library"
+          @click.stop="removeFromLibrary(row.game)"
+        >
+          <Icon name="x" :size="12" />
+        </button>
+      </div>
+
+      <div v-if="!visibleGames.length" class="library-no-matches">
+        <Icon name="search" :size="16" />
+        <span>No games match “{{ filter }}”.</span>
+        <button class="btn btn-ghost btn-sm" type="button" @click="filter = ''">
+          Clear filter
+        </button>
       </div>
     </div>
 
     <div v-else class="library-empty">
-      <div class="empty-orbit">
-        <span class="empty-ring"></span>
-        <span class="empty-core"><Icon name="gamepad" :size="24" /></span>
-        <span class="empty-star one"><Icon name="sparkles" :size="11" /></span>
-        <span class="empty-star two"><Icon name="sparkles" :size="8" /></span>
-      </div>
-      <h3>Your quest shelf is empty</h3>
-      <p>
-        Add a Discord-verified game. Questline creates a tiny runner with the game's executable
-        name, so Discord detects it without the full install.
-      </p>
-      <button class="btn btn-primary" type="button" @click="focusSearch">
-        <Icon name="search" :size="15" />
-        Find a game
+      <span class="empty-icon"><Icon name="gamepad" :size="19" /></span>
+      <strong>No games yet</strong>
+      <p>Add a title from Discord's detectable catalog to start a session.</p>
+      <button class="btn btn-secondary btn-sm" type="button" @click="openSearch">
+        <Icon name="search" :size="13" />
+        Browse catalog
       </button>
-
-      <div class="empty-suggestions">
-        <span class="suggestions-label">Popular picks</span>
-        <div class="suggestion-chips">
-          <button
-            v-for="game in suggestedGames"
-            :key="game.id"
-            class="chip"
-            type="button"
-            @click="choose(game)"
-          >
-            <GameArt :game="game" :size="18" :radius="5" />
-            {{ game.name }}
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <div v-if="games.length" class="library-foot">
-      <button class="foot-path" type="button" title="Open games folder" @click="openGamesFolder">
-        <Icon name="folder" :size="12" />
-        <span class="truncate mono">{{ state.settings.gamesDirectory }}</span>
-      </button>
-      <span class="foot-count">{{ formatNumber(state.games.length) }} games indexed</span>
     </div>
   </section>
 </template>
@@ -167,163 +136,191 @@ async function remove(game: Game) {
 <style scoped>
 .library-panel {
   display: flex;
+  height: 100%;
+  min-height: 0;
   flex-direction: column;
-  min-height: 540px;
-  overflow: hidden;
 }
 
-.head-actions {
+.library-head {
+  display: flex;
+  height: 42px;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.library-title {
   display: flex;
   align-items: center;
   gap: 6px;
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.count {
+  color: var(--overlay1);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
 }
 
 .inspecting {
-  display: inline-flex;
-  color: var(--text-faint);
+  color: var(--overlay1);
+}
+
+.library-filter {
+  display: flex;
+  height: 34px;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  margin: 6px 6px 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--mantle);
+  transition: border-color 0.12s ease;
+}
+
+.library-filter:focus-within {
+  border-color: var(--mauve);
+}
+
+.library-filter > svg {
+  flex: none;
+  color: var(--overlay1);
+}
+
+.library-filter input {
+  min-width: 0;
+  height: 100%;
+  flex: 1;
+  border: 0;
+  color: var(--text);
+  background: transparent;
+  font-size: 12px;
+}
+
+.library-filter input::placeholder {
+  color: var(--overlay1);
+}
+
+.filter-clear {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  place-items: center;
+  border-radius: 4px;
+  color: var(--overlay1);
+}
+
+.filter-clear:hover {
+  color: var(--text);
+  background: var(--surface0);
 }
 
 .library-list {
   flex: 1;
-  max-height: calc(100vh - 480px);
-  min-height: 220px;
-  padding: 0 10px 10px;
+  min-height: 0;
+  padding: 6px;
 }
 
 .game-row {
-  position: relative;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px;
-  margin-bottom: 3px;
+  padding: 0 4px 0 0;
   border: 1px solid transparent;
-  border-radius: 14px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  outline: none;
-  transition: 0.16s ease;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.game-row + .game-row {
+  margin-top: 1px;
 }
 
 .game-row:hover,
-.game-row:focus-visible {
-  border-color: var(--line);
-  background: var(--panel-hover);
-}
-
-.game-row:focus-visible {
-  outline: 2px solid var(--accent-strong);
-  outline-offset: 2px;
+.game-row:focus-within {
+  background: rgba(49, 50, 68, 0.55);
 }
 
 .game-row.selected {
-  border-color: rgba(124, 108, 255, 0.3);
-  background:
-    linear-gradient(90deg, rgba(124, 108, 255, 0.14), transparent 75%),
-    var(--panel-raised);
-  box-shadow:
-    inset 2px 0 0 var(--accent),
-    0 6px 20px rgba(0, 0, 0, 0.12);
+  border-color: var(--line);
+  background: var(--surface0);
 }
 
-.row-copy {
+.game-select {
   display: flex;
   min-width: 0;
   flex: 1;
-  flex-direction: column;
-  gap: 3px;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 4px 6px 8px;
+  text-align: left;
 }
 
-.row-title {
-  display: flex;
+.game-select:focus-visible {
+  border-radius: var(--radius-sm);
+  outline: 2px solid var(--mauve);
+  outline-offset: -1px;
+}
+
+.row-name {
   min-width: 0;
-  align-items: center;
-  gap: 5px;
+  flex: 1;
   color: var(--text);
-  font-size: 13.5px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-}
-
-.row-title .verified {
-  flex: none;
-  color: var(--accent-blue);
-}
-
-.row-meta {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 6px;
-  overflow: hidden;
-  color: var(--text-faint);
-  font-size: 11.5px;
-  white-space: nowrap;
-}
-
-.meta-dot {
-  width: 2px;
-  height: 2px;
-  flex: none;
-  border-radius: 99px;
-  background: var(--text-faint);
-}
-
-.alias {
-  max-width: 120px;
-}
-
-.row-status {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
 }
 
 .row-state {
   display: inline-flex;
-  height: 23px;
+  flex: none;
   align-items: center;
-  gap: 5px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: 99px;
-  color: var(--text-faint);
-  background: var(--panel-raised);
+  gap: 4px;
+  color: var(--overlay1);
   font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.row-state.ready {
+  color: var(--overlay2);
 }
 
 .row-state.live {
   color: var(--green);
-  border-color: rgba(61, 220, 151, 0.18);
-  background: var(--green-soft);
 }
 
-.state-dot {
+.row-state .dot {
   width: 4px;
   height: 4px;
-  border-radius: 99px;
-  background: var(--text-faint);
-}
-
-.row-state.ready .state-dot {
-  background: var(--accent);
 }
 
 .remove-button {
   display: grid;
-  width: 23px;
-  height: 23px;
+  width: 20px;
+  height: 20px;
+  flex: none;
   place-items: center;
-  border-radius: 6px;
-  color: var(--text-faint);
+  border-radius: 4px;
+  color: var(--overlay1);
   opacity: 0;
-  transition: 0.15s ease;
+  transition:
+    opacity 0.12s ease,
+    background 0.12s ease,
+    color 0.12s ease;
 }
 
 .game-row:hover .remove-button,
-.game-row:focus-visible .remove-button {
+.game-row:focus-within .remove-button,
+.remove-button:focus-visible {
   opacity: 1;
 }
 
@@ -332,14 +329,19 @@ async function remove(game: Game) {
   background: var(--red-soft);
 }
 
-.row-chevron {
-  color: var(--text-faint);
-  opacity: 0.5;
+.library-no-matches {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 30px 20px;
+  color: var(--overlay1);
+  font-size: 11.5px;
+  text-align: center;
 }
 
-.game-row.selected .row-chevron {
-  color: var(--accent-strong);
-  opacity: 1;
+.library-no-matches svg {
+  color: var(--overlay1);
 }
 
 .library-empty {
@@ -348,122 +350,36 @@ async function remove(game: Game) {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 28px 30px 34px;
+  padding: 28px 24px;
   text-align: center;
 }
 
-.empty-orbit {
-  position: relative;
+.empty-icon {
   display: grid;
-  width: 92px;
-  height: 92px;
+  width: 38px;
+  height: 38px;
+  margin-bottom: 12px;
   place-items: center;
-  margin-bottom: 18px;
+  border-radius: var(--radius-md);
+  color: var(--overlay1);
+  background: var(--surface0);
 }
 
-.empty-ring {
-  position: absolute;
-  inset: 4px;
-  border: 1px dashed var(--line-strong);
-  border-radius: 99px;
-}
-
-.empty-core {
-  display: grid;
-  width: 50px;
-  height: 50px;
-  place-items: center;
-  border: 1px solid rgba(124, 108, 255, 0.2);
-  border-radius: 16px;
-  color: var(--accent-strong);
-  background:
-    radial-gradient(circle at 30% 20%, rgba(124, 108, 255, 0.3), transparent 72%),
-    var(--panel-raised);
-  box-shadow: 0 0 30px rgba(124, 108, 255, 0.15);
-}
-
-.empty-star {
-  position: absolute;
-  color: var(--accent-blue);
-}
-
-.empty-star.one {
-  top: 10px;
-  right: 11px;
-}
-
-.empty-star.two {
-  bottom: 12px;
-  left: 9px;
-  opacity: 0.6;
-}
-
-.library-empty h3 {
-  margin-bottom: 6px;
-  font-size: 15px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
+.library-empty strong {
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-weight: 600;
 }
 
 .library-empty p {
-  max-width: 370px;
-  margin-bottom: 18px;
-  color: var(--text-muted);
-  font-size: 13px;
-  line-height: 1.6;
+  max-width: 210px;
+  margin-top: 4px;
+  color: var(--overlay1);
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 
-.empty-suggestions {
-  width: 100%;
-  max-width: 430px;
-  padding-top: 20px;
-  margin-top: 22px;
-  border-top: 1px solid var(--line);
-}
-
-.suggestions-label {
-  display: block;
-  margin-bottom: 10px;
-  color: var(--text-faint);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.11em;
-  text-transform: uppercase;
-}
-
-.chip {
-  height: 30px;
-  padding: 0 10px 0 6px;
-}
-
-.library-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 20px;
-  border-top: 1px solid var(--line);
-  background: var(--accent-softer);
-}
-
-.foot-path {
-  display: flex;
-  min-width: 0;
-  flex: 1;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-faint);
-  font-size: 11px;
-  text-align: left;
-}
-
-.foot-path:hover {
-  color: var(--text-muted);
-}
-
-.foot-count {
-  flex: none;
-  color: var(--text-faint);
-  font-size: 11px;
+.library-empty .btn {
+  margin-top: 14px;
 }
 </style>

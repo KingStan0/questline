@@ -20,17 +20,11 @@ export function formatNumber(value: number): string {
   return numberFormatter.format(value)
 }
 
-export function formatDuration(milliseconds: number, style: 'clock' | 'short' = 'clock'): string {
+export function formatDuration(milliseconds: number): string {
   const totalSeconds = Math.max(0, Math.floor(milliseconds / 1000))
   const hours = Math.floor(totalSeconds / 3600)
   const minutes = Math.floor((totalSeconds % 3600) / 60)
   const seconds = totalSeconds % 60
-
-  if (style === 'short') {
-    if (hours > 0) return `${hours}h ${minutes}m`
-    if (minutes > 0) return `${minutes}m ${seconds}s`
-    return `${seconds}s`
-  }
 
   if (hours > 0) {
     return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
@@ -38,18 +32,13 @@ export function formatDuration(milliseconds: number, style: 'clock' | 'short' = 
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
 }
 
-export function elapsedFormat(startedAt: string | number | Date, now = Date.now()): string {
-  const started = startedAt instanceof Date ? startedAt.getTime() : new Date(startedAt).getTime()
-  if (!Number.isFinite(started)) return '00:00'
-  return formatDuration(Math.max(0, now - started))
-}
-
-export function formatRelativeTime(value: string | number | Date): string {
+export function formatRelativeTime(value: string | number | Date, now = Date.now()): string {
   const date = value instanceof Date ? value : new Date(value)
-  const delta = Date.now() - date.getTime()
-  if (!Number.isFinite(delta)) return 'Unknown'
+  const timestamp = date.getTime()
+  if (!Number.isFinite(timestamp)) return 'Unknown'
 
-  const seconds = Math.round(delta / 1000)
+  const delta = now - timestamp
+  const seconds = Math.max(0, Math.round(delta / 1000))
   if (seconds < 10) return 'Just now'
   if (seconds < 60) return `${seconds}s ago`
   const minutes = Math.round(seconds / 60)
@@ -63,10 +52,11 @@ export function formatRelativeTime(value: string | number | Date): string {
 
 export function formatDateTime(value: string | number | Date): string {
   const date = value instanceof Date ? value : new Date(value)
+  if (!Number.isFinite(date.getTime())) return 'Unknown'
   return dateTimeFormatter.format(date)
 }
 
-export function gameIconUrl(game: Game, size = 128): string | null {
+export function gameIconUrl(game: Pick<Game, 'id' | 'icon'>, size = 128): string | null {
   if (!game.icon) return null
   return `https://cdn.discordapp.com/app-icons/${game.id}/${game.icon}.png?size=${size}`
 }

@@ -8,9 +8,8 @@ import {
   elapsedFor,
   executableStatus,
   gameInstalled,
-  gameSession,
   gameIsRunning,
-  openGameFolder,
+  gameSession,
   pushToast,
   selectedGame,
   startGame,
@@ -23,7 +22,6 @@ import {
   canonicalExecutableName,
   classNames,
   currentPlatform,
-  elapsedFormat,
   formatDuration,
   normalizePlatform,
   preferredExecutable,
@@ -33,14 +31,17 @@ import {
 
 const game = selectedGame
 const wantsRpc = ref(false)
+const advancedOpen = ref(false)
 
 const usableExecutables = computed(() => (game.value ? availableExecutables(game.value) : []))
-
 const platform = currentPlatform()
-
 const preferred = computed(() => (game.value ? preferredExecutable(game.value) : null))
-const platformLabel = computed(() => normalizePlatform(preferred.value?.os || platform))
 const platformName = normalizePlatform(platform)
+
+const runningSession = computed(() => (game.value ? gameSession(game.value.id) : null))
+const runningExecutableKey = computed(() =>
+  runningSession.value ? canonicalExecutableName(runningSession.value.executableName) : null,
+)
 
 const executableRows = computed(() => {
   const current = game.value
@@ -48,32 +49,28 @@ const executableRows = computed(() => {
   return usableExecutables.value.map((executable) => {
     const status = executableStatus(current.id, executable)
     const busy = state.busyKey === sessionKeyFor(current.id, executable.name)
-    const running = Boolean(status?.running)
+    const running =
+      Boolean(status?.running) ||
+      runningExecutableKey.value === canonicalExecutableName(executable.name)
     const installedExe = Boolean(status?.installed)
     const { folders, filename } = splitExecutable(executable.name)
     return {
       executable,
       folders,
       filename,
-      osBadge: executable.os.replace('win32', 'WIN'),
       running,
       busy,
-      isLauncher: executable.is_launcher,
       stateClass: running ? 'running' : installedExe ? 'installed' : 'missing',
       stateLabel: running ? 'Running' : installedExe ? 'Ready' : 'Not created',
       actionClass: running ? 'stop' : 'play',
       actionIcon: busy ? 'refresh' : running ? 'stop' : 'play',
-      actionLabel: busy ? 'Working...' : running ? 'Stop' : 'Play',
+      actionLabel: busy ? 'Working' : running ? 'Stop' : 'Play',
     }
   })
 })
 
 const runningExecutable = computed(
   () => executableRows.value.find((row) => row.running)?.executable || null,
-)
-
-const runningSession = computed(() =>
-  game.value ? gameSession(game.value.id) : null,
 )
 
 const activeExecutable = computed(() => {
@@ -90,15 +87,16 @@ const activeExecutable = computed(() => {
 })
 
 const isRunning = computed(() => (game.value ? gameIsRunning(game.value.id) : false))
-
 const installed = computed(() => (game.value ? gameInstalled(game.value.id) : false))
 
 const primaryBusy = computed(() => {
-  if (!game.value || !preferred.value) return false
-  return state.busyKey === sessionKeyFor(game.value.id, preferred.value.name)
+  if (!game.value) return false
+  const target = isRunning.value ? activeExecutable.value : preferred.value
+  if (!target) return false
+  return state.busyKey === sessionKeyFor(game.value.id, target.name)
 })
 
-const anyBusy = computed(() => Boolean(game.value && state.busyKey.startsWith(`${game.value.id}::`)))
+const anyBusy = computed(() => Boolean(state.busyKey))
 
 const rpcForThisGame = computed(
   () => state.rpc.connected && state.rpc.appId === game.value?.id,
@@ -109,9 +107,10 @@ const rpcElsewhere = computed(
 )
 
 const primaryLabel = computed(() => {
+  if (primaryBusy.value) return isRunning.value ? 'Stopping...' : 'Launching...'
+  if (anyBusy.value) return 'Working...'
   if (isRunning.value) return 'Stop session'
-  if (primaryBusy.value) return 'Launching...'
-  return installed.value ? 'Play again' : 'Install & play'
+  return 'Play'
 })
 
 const questHint = computed(() => {
@@ -121,13 +120,8 @@ const questHint = computed(() => {
       ? `Session live for ${elapsed}. Keep Discord open until the quest is credited.`
       : 'Session is live. Keep Discord open until the quest is credited.'
   }
-  if (installed.value) return 'Files are ready. Launch the game when Discord is open.'
-  return 'Questline will create a tiny runner named after this game executable.'
-})
-
-const pathLabel = computed(() => {
-  if (!game.value) return ''
-  return `${state.settings.gamesDirectory.replace(/[\\/]+$/, '')}/${game.value.id}`
+  if (installed.value) return 'Files are ready. Launch when Discord is open.'
+  return 'Questline creates a small runner named after this game executable.'
 })
 
 async function togglePrimary() {
@@ -159,10 +153,6 @@ async function copyId() {
   }
 }
 
-async function openFolder() {
-  if (game.value) await openGameFolder(game.value.id)
-}
-
 async function confirmRpc() {
   if (!game.value) return
   wantsRpc.value = false
@@ -178,8 +168,14 @@ async function toggleRpc() {
   }
 }
 
+function toggleAdvanced() {
+  advancedOpen.value = !advancedOpen.value
+  if (!advancedOpen.value) wantsRpc.value = false
+}
+
 watch(game, () => {
   wantsRpc.value = false
+  advancedOpen.value = false
 })
 </script>
 
@@ -187,204 +183,185 @@ watch(game, () => {
   <div class="detail">
     <template v-if="!game">
       <div class="detail-empty">
-        <div class="detail-orbit">
-          <span class="orbit-ring ring-one"></span>
-          <span class="orbit-ring ring-two"></span>
-          <span class="orbit-core"><Icon name="gamepad" :size="27" /></span>
-          <span class="orbit-dot dot-one"></span>
-          <span class="orbit-dot dot-two"></span>
-        </div>
-        <h3>Select a game</h3>
-        <p>Choose a title from your library to prepare a runner, launch a session, or inspect its executables.</p>
-        <div class="detail-mini-stats">
-          <div>
-            <strong>{{ state.library.length }}</strong>
-            <span>in library</span>
-          </div>
-          <div>
-            <strong>{{ state.sessions.length }}</strong>
-            <span>live now</span>
-          </div>
-        </div>
+        <span class="empty-icon"><Icon name="gamepad" :size="20" /></span>
+        <strong>No game selected</strong>
+        <p>Select a game from your library to prepare a session.</p>
       </div>
     </template>
 
     <template v-else>
       <div class="detail-scroll scroll-area">
-        <div class="game-head">
-          <GameArt :game="game" :size="66" :radius="18" glow />
+        <header class="game-head">
+          <GameArt :game="game" :size="52" :radius="10" />
+
           <div class="game-head-copy">
-            <div class="game-title-row">
-              <h2>{{ game.name }}</h2>
-              <span class="verified-badge" title="Discord verified game">
-                <Icon name="verified" :size="15" />
-              </span>
-            </div>
-            <div class="game-meta">
-              <button type="button" class="id-button" title="Copy app ID" @click="copyId">
-                <span class="mono">{{ game.id }}</span>
-                <Icon name="copy" :size="11" />
-              </button>
-              <span class="meta-exe">{{ game.executables.length }} executable{{ game.executables.length === 1 ? '' : 's' }}</span>
-            </div>
+            <h2>{{ game.name }}</h2>
+            <button
+              class="id-button"
+              type="button"
+              title="Copy app ID"
+              aria-label="Copy app ID"
+              @click="copyId"
+            >
+              <span class="mono">{{ game.id }}</span>
+              <Icon name="copy" :size="11" />
+            </button>
           </div>
-          <span
-            :class="classNames('state-pill', isRunning ? 'live' : installed ? 'ready' : 'idle')"
-          >
+
+          <span :class="classNames('state-pill', isRunning ? 'live' : installed ? 'ready' : 'idle')">
             <span :class="classNames('dot', isRunning && 'pulse')"></span>
             {{ isRunning ? 'Live' : installed ? 'Ready' : 'Not set up' }}
           </span>
-        </div>
+        </header>
 
-        <div class="quest-state" :class="{ live: isRunning }">
-          <span class="quest-icon">
-            <Icon :name="isRunning ? 'activity' : installed ? 'shield' : 'download'" :size="17" />
-          </span>
-          <div>
-            <strong>{{ isRunning ? 'Quest session active' : installed ? 'Runner files ready' : 'No files created yet' }}</strong>
-            <p>{{ questHint }}</p>
-          </div>
-          <span v-if="isRunning && runningSession" class="session-clock mono">
-            {{ elapsedFormat(runningSession.startedAt, state.now) }}
-          </span>
-        </div>
+        <p class="detail-hint">{{ questHint }}</p>
 
         <div class="primary-actions">
           <button
-            :class="classNames('btn btn-lg flex-1', isRunning ? 'btn-danger' : 'btn-primary')"
+            :class="classNames('btn btn-lg flex-1', isRunning ? 'btn-outline-danger' : 'btn-primary')"
             type="button"
             :disabled="anyBusy || (!preferred && !isRunning)"
             @click="togglePrimary"
           >
             <Icon
-              :name="primaryBusy ? 'refresh' : isRunning ? 'stop' : 'play'"
-              :size="16"
-              :class="{ spin: primaryBusy }"
+              :name="anyBusy ? 'refresh' : isRunning ? 'stop' : 'play'"
+              :size="15"
+              :class="{ spin: anyBusy }"
             />
             {{ primaryLabel }}
           </button>
-          <button
-            class="btn btn-secondary btn-lg btn-icon"
-            type="button"
-            title="Open game folder"
-            :disabled="!installed"
-            @click="openFolder"
-          >
-            <Icon name="folder" :size="17" />
-          </button>
+
         </div>
 
-        <div class="quick-meta">
-          <span class="pill">
-            <Icon name="gamepad" :size="12" />
-            {{ platformLabel }}
-          </span>
-          <span class="pill">
-            <Icon name="folder" :size="12" />
-            {{ installed ? 'Files ready' : 'Creates on launch' }}
-          </span>
-          <span class="pill" :class="{ green: state.discordOnline }">
-            <span :class="classNames('status-dot', state.discordOnline ? 'online' : 'offline')"></span>
-            {{ state.discordOnline ? 'Discord detected' : 'Discord closed' }}
-          </span>
-        </div>
+        <section class="detail-section">
+          <div class="section-head">
+            <span>Executables</span>
+            <span class="section-note">{{ platformName }} · {{ executableRows.length }}</span>
+          </div>
 
-        <div class="section-head">
-          <span>Launch target</span>
-          <span class="section-note">{{ executableRows.length }} available</span>
-        </div>
-
-        <div class="executable-list scroll-area">
-          <div
-            v-for="row in executableRows"
-            :key="row.executable.name"
-            class="executable-row"
-            :class="{ 'is-running': row.running }"
-          >
-            <span :class="classNames('os-badge', row.executable.os)">{{ row.osBadge }}</span>
-            <div class="exe-copy">
-              <div class="exe-path" :title="row.executable.name">
-                <template v-for="(folder, index) in row.folders" :key="`${folder}-${index}`">
-                  <span class="path-folder">{{ folder }}</span>
-                  <span class="path-sep">›</span>
-                </template>
-                <span class="path-file">{{ row.filename }}</span>
-              </div>
-              <div class="exe-meta">
+          <div class="executable-list scroll-area">
+            <div
+              v-for="row in executableRows"
+              :key="row.executable.name"
+              class="executable-row"
+              :class="{ 'is-running': row.running }"
+            >
+              <div class="exe-copy">
+                <div class="exe-path" :title="row.executable.name">
+                  <template v-for="(folder, index) in row.folders" :key="`${folder}-${index}`">
+                    <span class="path-folder">{{ folder }}</span>
+                    <span class="path-sep">›</span>
+                  </template>
+                  <span class="path-file">{{ row.filename }}</span>
+                </div>
                 <span :class="classNames('exe-state', row.stateClass)">
                   <span class="status-dot"></span>
                   {{ row.stateLabel }}
                 </span>
-                <span v-if="row.isLauncher" class="exe-tag">launcher</span>
               </div>
+
+              <button
+                :class="classNames('exe-action', row.actionClass)"
+                type="button"
+                :disabled="anyBusy || (isRunning && !row.running)"
+                :title="
+                  isRunning && !row.running
+                    ? 'Stop the current session before launching another executable.'
+                    : undefined
+                "
+                @click="toggleExecutable(row.executable)"
+              >
+                <Icon :name="row.actionIcon" :size="11" :class="{ spin: row.busy }" />
+                {{ row.actionLabel }}
+              </button>
             </div>
-            <button
-              :class="classNames('exe-action', row.actionClass)"
-              type="button"
-              :disabled="row.busy"
-              @click="toggleExecutable(row.executable)"
-            >
-              <Icon :name="row.actionIcon" :size="12" :class="{ spin: row.busy }" />
-              {{ row.actionLabel }}
-            </button>
+
+            <div v-if="!executableRows.length" class="no-executables">
+              <Icon name="alert" :size="14" />
+              Discord has not registered a launchable executable for this game on
+              {{ platformName }}.
+            </div>
           </div>
+        </section>
 
-          <div v-if="!executableRows.length" class="no-executables">
-            <Icon name="alert" :size="16" />
-            Discord has not registered a launchable executable for this game on {{ platformName }}.
-          </div>
-        </div>
-
-        <div class="section-head rpc-head">
-          <span>Rich Presence</span>
-          <span class="experimental-tag">Experimental</span>
-        </div>
-
-        <div v-if="wantsRpc" class="rpc-warning">
-          <Icon name="alert" :size="17" />
-          <div>
-            <strong>Use at your own risk</strong>
-            <p>
-              Rich Presence uses Discord's local RPC socket and a public app ID. It does not count
-              toward quests, and it may look suspicious. Questline recommends the normal runner
-              flow above.
-            </p>
-            <div class="rpc-warning-actions">
-              <button class="btn btn-sm btn-secondary" type="button" @click="wantsRpc = false">Cancel</button>
-              <button class="btn btn-sm btn-danger" type="button" :disabled="state.rpcBusy" @click="confirmRpc">
-                {{ state.rpcBusy ? 'Connecting...' : 'Connect anyway' }}
+        <section class="detail-section">
+          <div class="section-head">
+            <span>Advanced</span>
+            <div class="section-head-actions">
+              <span class="advanced-label">Rich Presence</span>
+              <span class="experimental-tag">Experimental</span>
+              <button
+                class="section-toggle"
+                type="button"
+                aria-controls="advanced-rpc"
+                :aria-expanded="advancedOpen"
+                :aria-label="advancedOpen ? 'Hide Rich Presence settings' : 'Show Rich Presence settings'"
+                @click="toggleAdvanced"
+              >
+                {{ advancedOpen ? 'Hide' : 'Show' }}
               </button>
             </div>
           </div>
-        </div>
 
-        <div v-else class="rpc-row">
-          <span class="rpc-icon" :class="{ connected: rpcForThisGame }">
-            <Icon name="discord" :size="17" />
-          </span>
-          <div class="rpc-copy">
-            <strong>
-              {{ rpcForThisGame ? 'Connected to Discord' : rpcElsewhere ? 'Connected to another game' : 'Test Rich Presence' }}
-            </strong>
-            <span>
-              {{ rpcForThisGame ? 'Discord is showing this game activity.' : 'Optional. Does not count toward quest progress.' }}
-            </span>
+          <div v-if="advancedOpen" id="advanced-rpc" class="advanced-body">
+            <div v-if="wantsRpc" class="rpc-warning">
+              <Icon name="alert" :size="15" />
+              <div>
+                <strong>Use at your own risk</strong>
+                <p>
+                  Rich Presence uses Discord's local RPC socket. It does not count toward quests and
+                  may look suspicious. The runner above is the recommended path.
+                </p>
+                <div class="rpc-warning-actions">
+                  <button class="btn btn-sm btn-secondary" type="button" @click="wantsRpc = false">
+                    Cancel
+                  </button>
+                  <button
+                    class="btn btn-sm btn-danger"
+                    type="button"
+                    :disabled="state.rpcBusy"
+                    @click="confirmRpc"
+                  >
+                    {{ state.rpcBusy ? 'Connecting...' : 'Connect anyway' }}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div v-else class="rpc-row">
+              <span class="rpc-icon" :class="{ connected: rpcForThisGame }">
+                <Icon name="discord" :size="15" />
+              </span>
+              <div class="rpc-copy">
+                <strong>
+                  {{
+                    rpcForThisGame
+                      ? 'Connected to Discord'
+                      : rpcElsewhere
+                        ? 'Connected to another game'
+                        : 'Test Rich Presence'
+                  }}
+                </strong>
+                <span>
+                  {{
+                    rpcForThisGame
+                      ? 'Discord is showing this game activity.'
+                      : 'Optional. Does not count toward quest progress.'
+                  }}
+                </span>
+              </div>
+              <button
+                class="btn btn-sm"
+                :class="rpcForThisGame ? 'btn-success' : 'btn-secondary'"
+                type="button"
+                :disabled="state.rpcBusy || rpcElsewhere"
+                @click="toggleRpc"
+              >
+                {{ state.rpcBusy ? 'Working...' : rpcForThisGame ? 'Disconnect' : 'Test' }}
+              </button>
+            </div>
           </div>
-          <button
-            class="btn btn-sm"
-            :class="rpcForThisGame ? 'btn-success' : 'btn-secondary'"
-            type="button"
-            :disabled="state.rpcBusy || rpcElsewhere"
-            @click="toggleRpc"
-          >
-            {{ state.rpcBusy ? 'Working...' : rpcForThisGame ? 'Disconnect' : 'Test' }}
-          </button>
-        </div>
-
-        <div class="detail-foot">
-          <Icon name="folder" :size="12" />
-          <span class="truncate mono">{{ pathLabel }}</span>
-        </div>
+        </section>
       </div>
     </template>
   </div>
@@ -392,274 +369,128 @@ watch(game, () => {
 
 <style scoped>
 .detail {
-  min-height: 540px;
+  height: 100%;
+  min-height: 0;
 }
 
 .detail-scroll {
-  max-height: calc(100vh - 198px);
-  padding: 22px;
+  height: 100%;
+  padding: 18px 20px 20px;
 }
 
 .detail-empty {
   display: flex;
-  min-height: 540px;
+  height: 100%;
+  min-height: 320px;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 42px 32px;
+  padding: 32px;
   text-align: center;
 }
 
-.detail-orbit {
-  position: relative;
+.empty-icon {
   display: grid;
-  width: 118px;
-  height: 118px;
-  margin-bottom: 24px;
+  width: 42px;
+  height: 42px;
+  margin-bottom: 12px;
   place-items: center;
+  border-radius: var(--radius-md);
+  color: var(--overlay1);
+  background: var(--surface0);
 }
 
-.orbit-ring {
-  position: absolute;
-  border: 1px dashed var(--line-strong);
-  border-radius: 99px;
-}
-
-.ring-one {
-  inset: 0;
-  animation: orbit-spin 26s linear infinite;
-}
-
-.ring-two {
-  inset: 17px;
-  border-style: solid;
-  opacity: 0.7;
-}
-
-.orbit-core {
-  display: grid;
-  width: 56px;
-  height: 56px;
-  place-items: center;
-  border: 1px solid rgba(124, 108, 255, 0.26);
-  border-radius: 18px;
-  color: var(--accent-strong);
-  background:
-    radial-gradient(circle at 30% 20%, rgba(124, 108, 255, 0.35), transparent 70%),
-    var(--panel-raised);
-  box-shadow: 0 0 38px rgba(124, 108, 255, 0.18);
-}
-
-.orbit-dot {
-  position: absolute;
-  width: 7px;
-  height: 7px;
-  border-radius: 99px;
-  background: var(--accent);
-  box-shadow: 0 0 12px var(--accent);
-}
-
-.dot-one {
-  top: 8px;
-  right: 25px;
-}
-
-.dot-two {
-  bottom: 16px;
-  left: 14px;
-  width: 4px;
-  height: 4px;
-  background: var(--accent-blue);
-}
-
-@keyframes orbit-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-.detail-empty h3 {
-  margin-bottom: 7px;
-  font-size: 17px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
+.detail-empty strong {
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-weight: 600;
 }
 
 .detail-empty p {
-  max-width: 290px;
-  color: var(--text-muted);
-  font-size: 13.5px;
-  line-height: 1.6;
-}
-
-.detail-mini-stats {
-  display: flex;
-  gap: 26px;
-  padding-top: 22px;
-  margin-top: 26px;
-  border-top: 1px solid var(--line);
-}
-
-.detail-mini-stats div {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.detail-mini-stats strong {
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: -0.03em;
-}
-
-.detail-mini-stats span {
-  color: var(--text-faint);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  max-width: 240px;
+  margin-top: 4px;
+  color: var(--overlay1);
+  font-size: 11.5px;
 }
 
 .game-head {
   display: flex;
   align-items: flex-start;
-  gap: 14px;
+  gap: 12px;
 }
 
 .game-head-copy {
   min-width: 0;
   flex: 1;
-  padding-top: 2px;
+  padding-top: 1px;
 }
 
-.game-title-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.game-title-row h2 {
+.game-head h2 {
   overflow: hidden;
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: -0.035em;
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   white-space: nowrap;
   text-overflow: ellipsis;
-}
-
-.verified-badge {
-  display: inline-flex;
-  flex: none;
-  color: var(--accent-blue);
-}
-
-.game-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 3px 8px;
-  margin-top: 5px;
-  color: var(--text-faint);
-  font-size: 12px;
-}
-
-.meta-exe {
-  white-space: nowrap;
 }
 
 .id-button {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  color: var(--text-muted);
-  font-size: 12px;
+  margin-top: 2px;
+  color: var(--overlay1);
+  font-size: 11px;
 }
 
 .id-button:hover {
-  color: var(--text);
+  color: var(--text-muted);
 }
 
 .state-pill {
   display: inline-flex;
-  height: 26px;
+  height: 22px;
   flex: none;
   align-items: center;
-  gap: 6px;
-  padding: 0 10px;
-  margin-top: 3px;
-  border: 1px solid var(--line);
-  border-radius: 99px;
-  color: var(--text-muted);
-  background: var(--panel-raised);
-  font-size: 11.5px;
-  font-weight: 650;
+  gap: 5px;
+  padding: 0 8px;
+  border-radius: 999px;
+  color: var(--overlay1);
+  background: var(--surface0);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.state-pill .dot {
+  width: 5px;
+  height: 5px;
+  background: var(--overlay1);
 }
 
 .state-pill.live {
   color: var(--green);
-  border-color: rgba(61, 220, 151, 0.2);
   background: var(--green-soft);
+}
+
+.state-pill.live .dot {
+  background: var(--green);
 }
 
 .state-pill.ready {
-  color: var(--accent-strong);
-  border-color: rgba(124, 108, 255, 0.2);
+  color: var(--mauve);
   background: var(--accent-soft);
 }
 
-.quest-state {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 12px;
-  margin-top: 18px;
-  border: 1px solid var(--line);
-  border-radius: 13px;
-  background: var(--panel-raised);
+.state-pill.ready .dot {
+  background: var(--mauve);
 }
 
-.quest-state.live {
-  border-color: rgba(61, 220, 151, 0.15);
-  background:
-    linear-gradient(90deg, rgba(61, 220, 151, 0.08), transparent 70%),
-    var(--panel-raised);
-}
-
-.quest-icon {
-  display: grid;
-  width: 30px;
-  height: 30px;
-  flex: none;
-  place-items: center;
-  border-radius: 9px;
-  color: var(--accent-strong);
-  background: var(--accent-soft);
-}
-
-.quest-state.live .quest-icon {
-  color: var(--green);
-  background: var(--green-soft);
-}
-
-.quest-state strong {
-  display: block;
-  color: var(--text-soft);
-  font-size: 12.5px;
-  font-weight: 650;
-}
-
-.quest-state p {
-  margin-top: 2px;
-  color: var(--text-faint);
-  font-size: 12px;
+.detail-hint {
+  margin-top: 10px;
+  color: var(--overlay1);
+  font-size: 11.5px;
   line-height: 1.5;
-}
-
-.session-clock {
-  margin-left: auto;
-  color: var(--green);
-  font-size: 12.5px;
-  font-weight: 600;
 }
 
 .primary-actions {
@@ -672,44 +503,71 @@ watch(game, () => {
   flex: 1;
 }
 
-.quick-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 12px;
+.detail-section {
+  margin-top: 22px;
 }
 
 .section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-bottom: 8px;
-  margin-top: 22px;
+  padding-bottom: 6px;
   border-bottom: 1px solid var(--line);
-  color: var(--text-faint);
-  font-size: 11.5px;
-  font-weight: 700;
-  letter-spacing: 0.11em;
+  color: var(--overlay1);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
 }
 
 .section-note {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
   font-weight: 500;
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
+}
+
+.section-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.advanced-label {
+  color: var(--overlay1);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0;
   text-transform: none;
 }
 
+.section-toggle {
+  color: var(--mauve);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.section-toggle:hover {
+  color: var(--lavender);
+}
+
+.advanced-body {
+  padding-top: 2px;
+}
+
 .executable-list {
-  max-height: 228px;
-  padding-top: 5px;
+  max-height: 210px;
 }
 
 .executable-row {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 8px 7px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--line);
+  border-left: 2px solid transparent;
 }
 
 .executable-row:last-child {
@@ -717,39 +575,8 @@ watch(game, () => {
 }
 
 .executable-row.is-running {
-  background: linear-gradient(90deg, rgba(61, 220, 151, 0.045), transparent);
-}
-
-.os-badge {
-  display: grid;
-  width: 36px;
-  height: 23px;
-  flex: none;
-  place-items: center;
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  color: var(--text-faint);
-  background: var(--bg-soft);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-}
-
-.os-badge.win32 {
-  color: #8bb8ff;
-  border-color: rgba(79, 140, 255, 0.18);
-  background: var(--blue-soft);
-}
-
-.os-badge.darwin {
-  color: #d3d6df;
-}
-
-.os-badge.linux {
-  color: #f5c46a;
-  border-color: rgba(245, 184, 95, 0.16);
-  background: var(--amber-soft);
+  background: rgba(166, 227, 161, 0.05);
+  border-left-color: var(--green);
 }
 
 .exe-copy {
@@ -770,13 +597,13 @@ watch(game, () => {
 
 .path-folder {
   overflow: hidden;
-  max-width: 96px;
-  color: var(--text-faint);
+  max-width: 110px;
+  color: var(--overlay1);
   text-overflow: ellipsis;
 }
 
 .path-sep {
-  color: var(--text-faint);
+  color: var(--overlay0);
   opacity: 0.6;
 }
 
@@ -786,19 +613,13 @@ watch(game, () => {
   text-overflow: ellipsis;
 }
 
-.exe-meta {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-top: 3px;
-}
-
 .exe-state {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  color: var(--text-faint);
-  font-size: 11px;
+  gap: 4px;
+  margin-top: 2px;
+  color: var(--overlay1);
+  font-size: 10.5px;
 }
 
 .exe-state .status-dot {
@@ -815,107 +636,91 @@ watch(game, () => {
 }
 
 .exe-state.installed {
-  color: var(--accent-strong);
+  color: var(--mauve);
 }
 
 .exe-state.installed .status-dot {
-  background: var(--accent);
-}
-
-.exe-tag {
-  padding: 1px 6px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  color: var(--text-faint);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  background: var(--mauve);
 }
 
 .exe-action {
   display: inline-flex;
-  height: 29px;
+  height: 24px;
   flex: none;
   align-items: center;
-  gap: 5px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
+  gap: 4px;
+  padding: 0 8px;
+  border-radius: 4px;
   color: var(--text-muted);
-  background: var(--panel-raised);
-  font-size: 11px;
-  font-weight: 650;
-  transition: 0.15s ease;
+  background: var(--surface0);
+  font-size: 10.5px;
+  font-weight: 600;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
 }
 
 .exe-action:hover:not(:disabled) {
   color: var(--text);
-  border-color: var(--line-strong);
+  background: var(--surface1);
 }
 
 .exe-action.play:hover:not(:disabled) {
-  color: var(--accent-strong);
-  border-color: rgba(124, 108, 255, 0.3);
+  color: var(--mauve);
   background: var(--accent-soft);
 }
 
 .exe-action.stop {
   color: var(--red);
-  border-color: rgba(255, 99, 116, 0.18);
   background: var(--red-soft);
 }
 
 .exe-action:disabled {
-  opacity: 0.5;
   cursor: wait;
+  opacity: 0.5;
 }
 
 .no-executables {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 13px 7px;
-  color: var(--amber);
-  font-size: 12px;
+  gap: 7px;
+  padding: 12px 2px;
+  color: var(--yellow);
+  font-size: 11.5px;
   line-height: 1.5;
 }
 
-.rpc-head {
-  margin-top: 18px;
-}
-
 .experimental-tag {
-  padding: 3px 7px;
-  border: 1px solid rgba(245, 184, 95, 0.18);
-  border-radius: 5px;
-  color: var(--amber);
-  background: var(--amber-soft);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  color: var(--yellow);
+  background: var(--yellow-soft);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: none;
 }
 
 .rpc-row {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 9px 7px;
+  padding: 9px 2px;
 }
 
 .rpc-icon {
   display: grid;
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   flex: none;
   place-items: center;
-  border-radius: 9px;
-  color: var(--text-faint);
-  background: var(--panel-raised);
+  border-radius: var(--radius-sm);
+  color: var(--overlay1);
+  background: var(--surface0);
 }
 
 .rpc-icon.connected {
-  color: #8f83ff;
+  color: var(--mauve);
   background: var(--accent-soft);
 }
 
@@ -929,58 +734,42 @@ watch(game, () => {
 
 .rpc-copy strong {
   color: var(--text-soft);
-  font-size: 12px;
-  font-weight: 650;
+  font-size: 11.5px;
+  font-weight: 600;
 }
 
 .rpc-copy span {
-  color: var(--text-faint);
-  font-size: 11.5px;
+  color: var(--overlay1);
+  font-size: 10.5px;
 }
 
 .rpc-warning {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 12px;
-  margin-top: 6px;
-  border: 1px solid rgba(245, 184, 95, 0.18);
-  border-radius: 12px;
-  color: var(--amber);
-  background: var(--amber-soft);
+  gap: 8px;
+  padding: 10px;
+  margin-top: 8px;
+  border-radius: var(--radius-sm);
+  color: var(--yellow);
+  background: var(--yellow-soft);
 }
 
 .rpc-warning strong {
   display: block;
-  margin-bottom: 3px;
-  font-size: 12px;
-  font-weight: 700;
+  margin-bottom: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
 }
 
 .rpc-warning p {
   color: var(--text-muted);
-  font-size: 11.5px;
-  line-height: 1.55;
+  font-size: 10.5px;
+  line-height: 1.5;
 }
 
 .rpc-warning-actions {
   display: flex;
   gap: 6px;
-  margin-top: 9px;
-}
-
-.detail-foot {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding-top: 14px;
-  margin-top: 14px;
-  border-top: 1px solid var(--line);
-  color: var(--text-faint);
-  font-size: 11px;
-}
-
-.detail-foot .mono {
-  font-size: 11px;
+  margin-top: 8px;
 }
 </style>
