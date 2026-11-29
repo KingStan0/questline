@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('questline', {
   getDiscordStatus: () => invoke('discord:status'),
   rpcConnect: (payload) => invoke('rpc:connect', payload),
   rpcDisconnect: () => invoke('rpc:disconnect'),
+  rpcStatus: () => invoke('rpc:status'),
   onRunnerEvent: (callback) => {
     const listener = (_event, payload) => callback(payload)
     ipcRenderer.on('runner:event', listener)

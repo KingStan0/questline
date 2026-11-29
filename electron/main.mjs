@@ -5,6 +5,7 @@ import {
   dialog,
   ipcMain,
   nativeTheme,
+  screen,
   shell,
 } from 'electron'
 import { execFile } from 'node:child_process'
@@ -30,7 +31,6 @@ const DEFAULT_SETTINGS = {
   gamesDirectory: '',
   stopGamesOnQuit: false,
   autoRefresh: true,
-  theme: 'dark',
 }
 
 let mainWindow = null
@@ -41,31 +41,25 @@ let cleanupComplete = false
 let cleanupStarted = false
 let saveQueue = Promise.resolve()
 let saveSequence = 0
+let stateVersion = 0
 let discordStatusCache = { online: false, checkedAt: 0 }
 
 const appEntryPath = path.join(projectRoot, 'dist', 'index.html')
 const appEntryUrl = pathToFileURL(appEntryPath).href
 
-function currentTheme() {
-  return ['dark', 'light', 'system'].includes(state?.settings?.theme)
-    ? state.settings.theme
-    : 'dark'
-}
-
-function applyNativeTheme() {
+function applyWindowChrome() {
   if (!state) return
-  nativeTheme.themeSource = currentTheme()
+  nativeTheme.themeSource = 'dark'
   updateTitleBar()
 }
 
 function updateTitleBar() {
   if (!mainWindow || mainWindow.isDestroyed()) return
-  const dark = nativeTheme.shouldUseDarkColors
   try {
     mainWindow.setTitleBarOverlay({
-      color: dark ? '#0a0c12' : '#f5f6fa',
-      symbolColor: dark ? '#aeb6c8' : '#3a4050',
-      height: 44,
+      color: '#1e1e2e',
+      symbolColor: '#a6adc8',
+      height: 48,
     })
   } catch {
     // Linux/macOS builds do not support the Windows title bar overlay.
@@ -74,6 +68,28 @@ function updateTitleBar() {
 
 function resourcesDirectory() {
   return app.isPackaged ? process.resourcesPath : path.join(projectRoot, 'resources')
+}
+
+function resolveShellTarget(target) {
+  if (typeof target !== 'string' || !target.trim()) throw new Error('No path supplied.')
+
+  const resolved = path.resolve(target)
+  const compare = (value) => (process.platform === 'win32' ? value.toLowerCase() : value)
+  const normalized = compare(resolved)
+  const roots = [app.getPath('userData'), resourcesDirectory(), state?.settings?.gamesDirectory]
+    .filter((root) => typeof root === 'string' && root)
+    .map((root) => path.resolve(root))
+
+  const allowed = roots.some((root) => {
+    const normalizedRoot = compare(root)
+    const prefix = normalizedRoot.endsWith(path.sep)
+      ? normalizedRoot
+      : `${normalizedRoot}${path.sep}`
+    return normalized === normalizedRoot || normalized.startsWith(prefix)
+  })
+
+  if (!allowed) throw new Error('That path is outside the Questline folders.')
+  return resolved
 }
 
 function bundledGamesPath() {
@@ -115,9 +131,6 @@ function sanitiseSettings(input, base = state.settings) {
   if (typeof input.autoRefresh === 'boolean') {
     next.autoRefresh = input.autoRefresh
   }
-  if (['dark', 'light', 'system'].includes(input.theme)) {
-    next.theme = input.theme
-  }
   return next
 }
 
@@ -133,14 +146,15 @@ function sanitiseLogs(input) {
       (entry) =>
         entry &&
         typeof entry.message === 'string' &&
-        ['info', 'success', 'warning', 'error'].includes(entry.type),
+        ['info', 'success', 'warning', 'error'].includes(entry.type) &&
+        Number.isFinite(new Date(entry.timestamp).getTime()),
     )
     .slice(0, 300)
     .map((entry) => ({
       id: String(entry.id || `${Date.now()}-${Math.random()}`),
       type: entry.type,
       message: entry.message.slice(0, 2000),
-      timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : new Date().toISOString(),
+      timestamp: new Date(entry.timestamp).toISOString(),
       gameId: typeof entry.gameId === 'string' ? entry.gameId : undefined,
     }))
 }
@@ -234,21 +248,35 @@ async function createWindow() {
   const width = Number.isFinite(saved?.width) ? Math.max(1000, saved.width) : 1240
   const height = Number.isFinite(saved?.height) ? Math.max(680, saved.height) : 820
 
+  // Drop a saved position that no longer overlaps a connected display (for
+  // example when the monitor it was last on has been unplugged).
+  const positionVisible =
+    Number.isFinite(saved?.x) &&
+    Number.isFinite(saved?.y) &&
+    screen.getAllDisplays().some(({ workArea }) => {
+      return (
+        saved.x < workArea.x + workArea.width &&
+        saved.x + width > workArea.x &&
+        saved.y < workArea.y + workArea.height &&
+        saved.y + height > workArea.y
+      )
+    })
+
   mainWindow = new BrowserWindow({
     width,
     height,
-    x: Number.isFinite(saved?.x) ? saved.x : undefined,
-    y: Number.isFinite(saved?.y) ? saved.y : undefined,
+    x: positionVisible ? saved.x : undefined,
+    y: positionVisible ? saved.y : undefined,
     minWidth: 1000,
     minHeight: 680,
     show: false,
-    backgroundColor: '#0a0c12',
+    backgroundColor: '#1e1e2e',
     title: 'Questline',
     titleBarStyle: 'hidden',
     titleBarOverlay: {
-      color: '#0a0c12',
-      symbolColor: '#aeb6c8',
-      height: 44,
+      color: '#1e1e2e',
+      symbolColor: '#a6adc8',
+      height: 48,
     },
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -274,7 +302,9 @@ async function createWindow() {
       } else {
         const target = new URL(url)
         allowed =
-          target.protocol === 'file:' && target.pathname === new URL(appEntryUrl).pathname
+          target.protocol === 'file:' &&
+          target.host === '' &&
+          target.pathname === new URL(appEntryUrl).pathname
       }
     } catch {
       allowed = false
@@ -337,20 +367,45 @@ function setupIpc() {
   register('state:get', async () => publicState())
 
   register('state:save', async (payload) => {
-    const previousDirectory = state.settings.gamesDirectory
-    state.settings = sanitiseSettings(payload?.settings)
-    state.library = Array.isArray(payload?.library)
+    const version = ++stateVersion
+    const previousSettings = state.settings
+    const previousLibrary = state.library
+    const previousLogs = state.logs
+    const nextSettings = sanitiseSettings(payload?.settings)
+    const nextLibrary = Array.isArray(payload?.library)
       ? sanitiseLibrary(payload.library)
-      : state.library
-    state.logs = Array.isArray(payload?.logs) ? sanitiseLogs(payload.logs) : state.logs
+      : previousLibrary
+    const nextLogs = Array.isArray(payload?.logs) ? sanitiseLogs(payload.logs) : previousLogs
+    const directoryChanged = nextSettings.gamesDirectory !== previousSettings.gamesDirectory
 
-    if (state.settings.gamesDirectory !== previousDirectory) {
-      await fsp.mkdir(state.settings.gamesDirectory, { recursive: true })
-      runnerService.setGamesDirectory(state.settings.gamesDirectory)
+    // Validate the new folder before touching in-memory state. If this fails,
+    // the renderer keeps its previous folder and receives a real error.
+    if (directoryChanged) {
+      if (runnerService.sessions.size > 0) {
+        throw new Error('Stop active sessions before changing the games folder.')
+      }
+      await fsp.mkdir(nextSettings.gamesDirectory, { recursive: true })
     }
 
-    applyNativeTheme()
-    await saveStateFile()
+    state.settings = nextSettings
+    state.library = nextLibrary
+    state.logs = nextLogs
+    if (directoryChanged) runnerService.setGamesDirectory(nextSettings.gamesDirectory)
+
+    try {
+      await saveStateFile()
+    } catch (error) {
+      // Only roll back if no newer save has landed in the meantime, otherwise
+      // this failure would clobber a newer in-memory snapshot.
+      if (version === stateVersion) {
+        state.settings = previousSettings
+        state.library = previousLibrary
+        state.logs = previousLogs
+        if (directoryChanged) runnerService.setGamesDirectory(previousSettings.gamesDirectory)
+      }
+      throw error
+    }
+
     return publicState()
   })
 
@@ -403,16 +458,15 @@ function setupIpc() {
   register('runner:list', async () => runnerService.listRunning())
 
   register('shell:open-path', async (target) => {
-    if (typeof target !== 'string' || !target) throw new Error('No path supplied.')
-    const resolved = path.resolve(target)
+    const resolved = resolveShellTarget(target)
     const error = await shell.openPath(resolved)
     if (error) throw new Error(error)
     return { opened: resolved }
   })
 
   register('shell:reveal-path', async (target) => {
-    if (typeof target !== 'string' || !target) throw new Error('No path supplied.')
-    shell.showItemInFolder(path.resolve(target))
+    const resolved = resolveShellTarget(target)
+    shell.showItemInFolder(resolved)
     return { revealed: true }
   })
 
@@ -432,20 +486,22 @@ function setupIpc() {
     }
 
     let online = false
-    for (const processName of ['Discord.exe', 'DiscordCanary.exe', 'DiscordPTB.exe']) {
-      try {
-        const { stdout } = await execFileAsync(
-          'tasklist.exe',
-          ['/FI', `IMAGENAME eq ${processName}`, '/NH'],
-          { windowsHide: true, timeout: 5000 },
-        )
-        if (stdout.toLowerCase().includes(processName.toLowerCase())) {
-          online = true
-          break
-        }
-      } catch {
-        // tasklist is not available; leave the status offline.
-      }
+    try {
+      const { stdout } = await execFileAsync('tasklist.exe', ['/NH'], {
+        windowsHide: true,
+        timeout: 5000,
+      })
+      const images = new Set(
+        stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim().split(/\s+/)[0]?.toLowerCase())
+          .filter(Boolean),
+      )
+      online = ['discord.exe', 'discordcanary.exe', 'discordptb.exe'].some((name) =>
+        images.has(name),
+      )
+    } catch {
+      // tasklist is not available; leave the status offline.
     }
 
     discordStatusCache = { online, checkedAt: Date.now() }
@@ -457,7 +513,14 @@ function setupIpc() {
     if (!/^\d{1,25}$/.test(appId)) throw new Error('The application id is invalid.')
     const name = String(payload?.name || 'Discord game').slice(0, 120)
     await discordRpc.connect(appId)
-    await discordRpc.setActivity({ name })
+    try {
+      await discordRpc.setActivity({ name })
+    } catch (error) {
+      // Do not leave a half-connected socket behind if Discord rejects the
+      // activity; the next Test click should start from a clean state.
+      await discordRpc.disconnect(true).catch(() => undefined)
+      throw error
+    }
     return discordRpc.status()
   })
 
@@ -465,6 +528,8 @@ function setupIpc() {
     await discordRpc.disconnect(true)
     return discordRpc.status()
   })
+
+  register('rpc:status', async () => discordRpc.status())
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -481,12 +546,10 @@ if (!app.requestSingleInstanceLock()) {
     .whenReady()
     .then(async () => {
       await loadState()
-      applyNativeTheme()
+      applyWindowChrome()
       setupRunnerService()
       setupIpc()
       await createWindow()
-
-      nativeTheme.on('updated', updateTitleBar)
 
       app.on('activate', () => {
         if (BrowserWindow.getAllWindows().length === 0) createWindow()

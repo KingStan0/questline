@@ -1,5 +1,4 @@
 export type Page = 'board' | 'activity' | 'settings'
-export type Theme = 'dark' | 'light' | 'system'
 export type LogType = 'info' | 'success' | 'warning' | 'error'
 
 export interface GameExecutable {
@@ -27,7 +26,6 @@ export interface Settings {
   gamesDirectory: string
   stopGamesOnQuit: boolean
   autoRefresh: boolean
-  theme: Theme
 }
 
 export interface LogEntry {
@@ -121,6 +119,7 @@ interface QuestlineApi {
   getDiscordStatus: () => Promise<{ online: boolean; checkedAt: number }>
   rpcConnect: (payload: { appId: string; name: string }) => Promise<RpcStatus>
   rpcDisconnect: () => Promise<RpcStatus>
+  rpcStatus: () => Promise<RpcStatus>
   onRunnerEvent: (callback: (event: RunnerEvent) => void) => () => void
 }
 

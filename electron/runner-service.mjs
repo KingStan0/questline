@@ -63,56 +63,6 @@ $result = Get-CimInstance Win32_Process | Where-Object {
 Write-Output (ConvertTo-Json -InputObject @($result) -Compress)
 `
 
-const KILL_ROOT = `
-$ErrorActionPreference = 'SilentlyContinue'
-$root = [string]$env:QUESTLINE_ROOT
-if (-not $root) {
-  Write-Output '0'
-  exit 0
-}
-$root = $root.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
-$targets = Get-CimInstance Win32_Process | Where-Object {
-  $exe = $_.ExecutablePath
-  if (-not $exe) { return $false }
-  if (-not $exe.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
-  $relative = $exe.Substring($root.Length)
-  $separator = $relative.IndexOf([System.IO.Path]::DirectorySeparatorChar)
-  $separator -gt 0 -and $relative.Substring(0, $separator) -match '^[0-9]{1,25}$'
-}
-$count = 0
-foreach ($target in @($targets)) {
-  try {
-    Stop-Process -Id $target.ProcessId -Force -ErrorAction Stop
-    $count++
-  } catch {}
-}
-Write-Output ([string]$count)
-`
-
-const KILL_PATHS = `
-$ErrorActionPreference = 'SilentlyContinue'
-$paths = @()
-if ($env:QUESTLINE_PATHS) {
-  $paths = @($env:QUESTLINE_PATHS | ConvertFrom-Json)
-}
-if ($paths.Count -eq 0) {
-  Write-Output '0'
-  exit 0
-}
-$targets = Get-CimInstance Win32_Process | Where-Object {
-  $exe = $_.ExecutablePath
-  $exe -and ($paths -contains $exe)
-}
-$count = 0
-foreach ($target in @($targets)) {
-  try {
-    Stop-Process -Id $target.ProcessId -Force -ErrorAction Stop
-    $count++
-  } catch {}
-}
-Write-Output ([string]$count)
-`
-
 const PROCESS_BY_PID = `
 $ErrorActionPreference = 'SilentlyContinue'
 $processId = [int]$env:QUESTLINE_PID
@@ -181,6 +131,32 @@ function canonicalExecutableName(executableName) {
 }
 
 const RUNNER_SIGNATURE = Buffer.from('QuestlineRunnerWindow', 'utf16le')
+const LOCK_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES'])
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // EPERM means the process exists but cannot be signalled by this user.
+    return error?.code === 'EPERM'
+  }
+}
+
+// Windows keeps a running executable mapped with write sharing disabled, so a
+// write-open is a cheap and reliable "is this file running?" test. This avoids
+// spawning PowerShell/Get-CimInstance, which costs over a second per call.
+async function isFileLocked(filePath) {
+  try {
+    const handle = await fs.open(filePath, 'r+')
+    await handle.close()
+    return false
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false
+    return LOCK_ERROR_CODES.has(error?.code)
+  }
+}
 
 async function isQuestlineRunner(filePath) {
   try {
@@ -232,10 +208,16 @@ export class RunnerService {
     this.runnerPath = runnerPath
     this.onEvent = onEvent
     this.sessions = new Map()
+    this.rootReady = false
+    this.discovered = false
+    this.discoveryPromise = null
   }
 
   setGamesDirectory(directory) {
     this.gamesDirectory = path.resolve(directory)
+    this.rootReady = false
+    this.discovered = false
+    this.discoveryPromise = null
   }
 
   sessionKey(gameId, executableName) {
@@ -263,7 +245,9 @@ export class RunnerService {
   }
 
   async ensureRoot() {
+    if (this.rootReady) return
     await fs.mkdir(this.gamesDirectory, { recursive: true })
+    this.rootReady = true
   }
 
   async inspectMany(games) {
@@ -278,7 +262,7 @@ export class RunnerService {
         if (!entry || typeof entry.name !== 'string') continue
         try {
           const { target } = this.targetFor(gameId, entry.name)
-          rows.push({ executable: entry.name, os: entry.os, target })
+          rows.push({ executable: entry.name, target })
         } catch {
           // A malformed catalog entry should not hide the status of every other game.
         }
@@ -286,25 +270,50 @@ export class RunnerService {
       groups.push({ gameId, rows })
     }
 
-    const allPaths = groups.flatMap((group) => group.rows.map((row) => row.target))
-    const processes = await this.findProcessesByPaths(allPaths)
-    const byPath = new Map(processes.map((entry) => [pathKey(entry.path), entry]))
-
     const result = {}
-    for (const group of groups) {
-      const gameResult = {}
-      for (const row of group.rows) {
-        const process = byPath.get(pathKey(row.target))
-        gameResult[row.executable] = {
-          installed: existsSync(row.target),
-          running: Boolean(process),
-          pid: process?.pid ?? null,
-          startedAt: process?.startedAt ?? null,
-          path: row.target,
-        }
-      }
-      result[group.gameId] = gameResult
-    }
+    await Promise.all(
+      groups.map(async (group) => {
+        const gameResult = {}
+        await Promise.all(
+          group.rows.map(async (row) => {
+            const key = this.sessionKey(group.gameId, row.executable)
+            const known = this.sessions.get(key)
+            const installed = existsSync(row.target)
+            const locked = installed ? await isFileLocked(row.target) : false
+            let running = false
+            let pid = null
+            let startedAt = null
+
+            if (known) {
+              // A runner that is really alive keeps its file locked. Requiring
+              // both prevents a recycled PID from being shown as a session.
+              if (locked && isPidAlive(known.pid)) {
+                running = true
+                pid = known.pid
+                startedAt = known.startedAt
+              } else {
+                this.sessions.delete(key)
+              }
+            }
+
+            if (!running && locked) {
+              // Only Questline's own runner copies count as running. A real game
+              // living at the same path must never be presented as a session.
+              running = await isQuestlineRunner(row.target)
+            }
+
+            gameResult[row.executable] = {
+              installed,
+              running,
+              pid,
+              startedAt,
+              path: row.target,
+            }
+          }),
+        )
+        result[group.gameId] = gameResult
+      }),
+    )
 
     return result
   }
@@ -322,16 +331,18 @@ export class RunnerService {
 
     // Never replace a real game file. Runners copied by Questline carry a
     // recognizable window-class signature, so upgrades can still overwrite them.
-    if (existsSync(target) && !(await isQuestlineRunner(target))) {
-      throw new Error(
-        `Refusing to replace an existing file that was not created by Questline: ${target}`,
-      )
-    }
+    if (existsSync(target)) {
+      if (!(await isQuestlineRunner(target))) {
+        throw new Error(
+          `Refusing to replace an existing file that was not created by Questline: ${target}`,
+        )
+      }
 
-    // Never overwrite a runner that is currently in use. Windows would reject
-    // the write anyway, but returning a useful message is friendlier.
-    const running = await this.findProcessesByPaths([target])
-    if (running.length === 0) {
+      // Never overwrite a runner that is currently in use.
+      if (!(await isFileLocked(target))) {
+        await fs.copyFile(this.runnerPath, target)
+      }
+    } else {
       await fs.copyFile(this.runnerPath, target)
     }
 
@@ -342,19 +353,37 @@ export class RunnerService {
     const { target, folder, filename } = this.targetFor(gameId, executableName)
     const displayName =
       typeof gameName === 'string' && gameName.trim() ? gameName.trim() : filename
+    const key = this.sessionKey(gameId, executableName)
 
-    const existing = await this.findProcessesByPaths([target])
-    if (existing.length > 0) {
+    const known = this.sessions.get(key)
+    if (known) {
+      if (isPidAlive(known.pid) && existsSync(target) && (await isFileLocked(target))) {
+        return { ...known, gameName: known.gameName || displayName, alreadyRunning: true }
+      }
+      this.sessions.delete(key)
+    }
+
+    // If the target is not locked, nothing is running from that path, so this
+    // fast path avoids a full process enumeration before every launch.
+    if (existsSync(target) && (await isFileLocked(target))) {
+      if (!(await isQuestlineRunner(target))) {
+        throw new Error(`Another program is already running from ${target}.`)
+      }
+
+      // Untracked runner (for example after a crash). Resolve its pid once.
+      const existing = await this.findProcessesByPaths([target])
       const process = existing[0]
-      const session = this.remember({
-        gameId,
-        gameName: displayName,
-        executableName,
-        path: target,
-        pid: process.pid,
-        startedAt: process.startedAt,
-      })
-      return { ...session, alreadyRunning: true }
+      if (process) {
+        const session = this.remember({
+          gameId,
+          gameName: displayName,
+          executableName,
+          path: target,
+          pid: process.pid,
+          startedAt: process.startedAt,
+        })
+        return { ...session, alreadyRunning: true }
+      }
     }
 
     await this.install({ gameId, executableName })
@@ -414,15 +443,28 @@ export class RunnerService {
 
   async stop({ gameId, executableName }) {
     const { target } = this.targetFor(gameId, executableName)
-    const processes = await this.findProcessesByPaths([target])
+    const session = this.sessions.get(this.sessionKey(gameId, executableName))
+    const locked = existsSync(target) ? await isFileLocked(target) : false
     let stopped = 0
 
-    for (const process of processes) {
-      if (await this.killPid(process.pid)) stopped++
+    // Prefer the pid we already track: this is a single taskkill, no scan. The
+    // lock test makes sure a recycled PID is never killed.
+    if (session && locked) {
+      if (await this.killPid(session.pid)) stopped++
     }
 
-    const session = this.forget(gameId, executableName)
-    if (stopped === 0 && session) {
+    // Only enumerate processes when the file is actually locked and the known
+    // session could not stop it (for example an untracked runner after a crash).
+    if (stopped === 0 && locked) {
+      const processes = await this.findProcessesByPaths([target])
+      for (const process of processes) {
+        if (!session && !(await isQuestlineRunner(process.path))) continue
+        if (await this.killPid(process.pid)) stopped++
+      }
+    }
+
+    this.forget(gameId, executableName)
+    if (stopped === 0 && session && locked) {
       // The path query can fail while the process is still alive. Verify the
       // PID still points at the expected runner before using the fallback.
       const current = await this.findProcessById(session.pid)
@@ -437,22 +479,21 @@ export class RunnerService {
   async stopAll() {
     await this.ensureRoot()
     let stopped = 0
-    let broadStopCompleted = false
 
-    // A drive root would otherwise match nearly every process on the drive.
-    if (!this.isFilesystemRoot()) {
-      try {
-        const output = await runPowerShell(KILL_ROOT, {
-          QUESTLINE_ROOT: this.gamesDirectory,
-        })
-        stopped = Number.parseInt(output, 10) || 0
-        broadStopCompleted = true
-      } catch {
-        // Fall back to the sessions we know about.
-      }
+    // listRunning only returns verified Questline runner copies. Never use a
+    // broad path kill here: a user-chosen games folder can contain real games.
+    let live = null
+    try {
+      live = await this.listRunning()
+    } catch {
+      live = null
     }
 
-    if (!broadStopCompleted) {
+    if (live) {
+      for (const session of live) {
+        if (await this.killPid(session.pid)) stopped++
+      }
+    } else {
       for (const session of [...this.sessions.values()]) {
         const current = await this.findProcessById(session.pid)
         if (
@@ -465,8 +506,8 @@ export class RunnerService {
       }
     }
 
-    const live = await this.listRunning().catch(() => null)
-    const livePaths = live ? new Set(live.map((entry) => pathKey(entry.path))) : null
+    const remaining = await this.listRunning().catch(() => null)
+    const livePaths = remaining ? new Set(remaining.map((entry) => pathKey(entry.path))) : null
     const ended = []
     for (const [key, session] of [...this.sessions.entries()]) {
       if (!livePaths || !livePaths.has(pathKey(session.path))) {
@@ -483,6 +524,48 @@ export class RunnerService {
 
   async listRunning() {
     await this.ensureRoot()
+
+    // A full process scan is only needed once per app run, to adopt sessions
+    // that survived a previous launch. After that the session map is kept
+    // current by launch/exit events and cheap PID liveness checks.
+    if (!this.discovered) {
+      if (!this.discoveryPromise) {
+        this.discoveryPromise = this.discover()
+          .catch(() => undefined)
+          .finally(() => {
+            this.discovered = true
+          })
+      }
+      await this.discoveryPromise
+    }
+
+    const live = []
+    for (const [key, session] of [...this.sessions.entries()]) {
+      // Require both a live pid and a locked runner file so a recycled PID
+      // cannot be reported (or later killed) as a session.
+      const alive =
+        isPidAlive(session.pid) &&
+        existsSync(session.path) &&
+        (await isFileLocked(session.path))
+      if (!alive) {
+        this.sessions.delete(key)
+        continue
+      }
+      live.push({
+        key,
+        gameId: session.gameId,
+        gameName: session.gameName ?? null,
+        executableName: session.executableName,
+        path: session.path,
+        pid: session.pid,
+        startedAt: session.startedAt,
+      })
+    }
+
+    return live
+  }
+
+  async discover() {
     let processes = []
     try {
       const output = await runPowerShell(ROOT_QUERY, {
@@ -490,15 +573,10 @@ export class RunnerService {
       })
       processes = parseProcessList(output)
     } catch {
-      processes = [...this.sessions.values()].map((session) => ({
-        pid: session.pid,
-        path: session.path,
-        startedAt: session.startedAt,
-      }))
+      return
     }
 
     const root = path.resolve(this.gamesDirectory)
-    const discovered = []
 
     for (const process of processes) {
       const relative = path.relative(root, process.path)
@@ -511,22 +589,23 @@ export class RunnerService {
         continue
       }
       const segments = relative.split(path.sep)
-      if (segments.length < 2) continue
+      if (segments.length < 2 || !isValidGameId(segments[0])) continue
       const gameId = segments[0]
       const executableName = segments.slice(1).join('\\')
-      const known = this.sessions.get(this.sessionKey(gameId, executableName))
-      discovered.push({
-        key: this.sessionKey(gameId, executableName),
+      const key = this.sessionKey(gameId, executableName)
+      if (this.sessions.has(key)) continue
+      // Require the runner signature for anything discovered only through the
+      // process list, so a real game in the same folder is never adopted.
+      if (!(await isQuestlineRunner(process.path))) continue
+      this.remember({
         gameId,
-        gameName: known?.gameName ?? null,
+        gameName: null,
         executableName,
         path: process.path,
         pid: process.pid,
-        startedAt: known?.startedAt ?? process.startedAt,
+        startedAt: process.startedAt,
       })
     }
-
-    return discovered
   }
 
   async findProcessesByPaths(paths) {
@@ -551,10 +630,6 @@ export class RunnerService {
     } catch {
       return null
     }
-  }
-
-  isFilesystemRoot() {
-    return path.parse(this.gamesDirectory).root.toLowerCase() === this.gamesDirectory.toLowerCase()
   }
 
   async killPid(pid) {

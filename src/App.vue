@@ -4,8 +4,9 @@ import AppSidebar from '@/components/AppSidebar.vue'
 import AppTopbar from '@/components/AppTopbar.vue'
 import BootScreen from '@/components/BootScreen.vue'
 import ErrorScreen from '@/components/ErrorScreen.vue'
+import SearchBox from '@/components/SearchBox.vue'
 import ToastStack from '@/components/ToastStack.vue'
-import { closeSearch, initialize, setPage, state } from '@/store'
+import { closeSearch, initialize, openSearch, setPage, state } from '@/store'
 import ActivityView from '@/views/ActivityView.vue'
 import BoardView from '@/views/BoardView.vue'
 import SettingsView from '@/views/SettingsView.vue'
@@ -15,13 +16,6 @@ const view = computed(() => {
   if (state.page === 'settings') return SettingsView
   return BoardView
 })
-
-function focusSearch() {
-  setPage('board')
-  window.setTimeout(() => {
-    window.dispatchEvent(new CustomEvent('questline:focus-search'))
-  }, 70)
-}
 
 function handleKeydown(event: KeyboardEvent) {
   const target = event.target as HTMLElement | null
@@ -35,17 +29,22 @@ function handleKeydown(event: KeyboardEvent) {
 
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
-    focusSearch()
+    openSearch()
+    return
+  }
+
+  if (state.searchOpen) {
+    if (event.key === 'Escape') closeSearch()
     return
   }
 
   if (!typing && event.key === '/') {
     event.preventDefault()
-    focusSearch()
+    openSearch()
     return
   }
 
-  if (!typing && !event.ctrlKey && !event.metaKey && !event.altKey) {
+  if (!typing && state.ready && !event.ctrlKey && !event.metaKey && !event.altKey) {
     if (event.key === '1') {
       setPage('board')
       return
@@ -91,5 +90,6 @@ onBeforeUnmount(() => {
     </div>
   </div>
 
+  <SearchBox />
   <ToastStack />
 </template>

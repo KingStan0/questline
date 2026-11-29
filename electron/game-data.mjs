@@ -88,16 +88,26 @@ async function fetchJson(url, timeoutMs = 30_000) {
 export async function loadGameData({ bundledPath, cachePath }) {
   const cached = await readJson(cachePath)
   if (cached && isValidGameList(cached.games)) {
-    return {
-      games: cached.games,
-      source: cached.source || DATA_SOURCES.CACHE,
-      updatedAt: cached.updatedAt || null,
-      cached: true,
+    // Normalise the cache too: an older or hand-edited file must not be able
+    // to hand the renderer a game with missing aliases or executables.
+    const games = normalizeGameList(cached.games)
+    if (isValidGameList(games)) {
+      return {
+        games,
+        source: cached.source || DATA_SOURCES.CACHE,
+        updatedAt: cached.updatedAt || null,
+        cached: true,
+      }
     }
   }
 
   const bundled = await readJson(bundledPath)
   if (!isValidGameList(bundled)) {
+    throw new Error('The bundled game list is missing or invalid.')
+  }
+
+  const games = normalizeGameList(bundled)
+  if (!isValidGameList(games)) {
     throw new Error('The bundled game list is missing or invalid.')
   }
 
@@ -109,7 +119,7 @@ export async function loadGameData({ bundledPath, cachePath }) {
   }
 
   return {
-    games: normalizeGameList(bundled),
+    games,
     source: DATA_SOURCES.BUNDLED,
     updatedAt,
     cached: false,
@@ -124,6 +134,10 @@ export async function refreshGameData({ cachePath }) {
     }
 
     const games = normalizeGameList(raw)
+    if (!isValidGameList(games)) {
+      throw new Error('The response did not look like a Discord game list.')
+    }
+
     const payload = {
       version: 2,
       source: DATA_SOURCES.DISCORD,

@@ -13,7 +13,7 @@ Questline searches Discord's detectable-game catalog and launches a tiny session
 - Live session monitor with elapsed time and stop controls
 - Local activity log for launches, stops, syncs, and errors
 - Catalog refresh from Discord's public API, with bundled and cached fallbacks
-- Dark, light, and system themes
+- Catppuccin Mocha interface
 - Optional Rich Presence preview (cosmetic only; does not count toward quests)
 
 ## Requirements
@@ -76,7 +76,7 @@ src/
   store.ts             Reactive application state and actions
   utils.ts             Formatting, path, search, and platform helpers
   components/          Reusable UI pieces
-  views/               Quest board, activity, and settings pages
+  views/               Library, activity, and settings pages
 resources/
   runner.exe           Tiny Windows session runner
   gamelist.json        Bundled Discord game snapshot
@@ -95,7 +95,7 @@ The renderer never talks to the operating system directly. It calls the typed br
 | `npm run typecheck` | Run `vue-tsc` without emitting files |
 | `npm run build` | Type-check and build the renderer into `dist/` |
 | `npm run preview` | Build and run the production renderer |
-| `npm run test:runner` | Install, launch, discover, and stop a real runner |
+| `npm run test:runner` | Install, launch, discover, stop a runner, and verify non-runners are ignored |
 | `npm run test:ui` | Build and run the scripted UI smoke test |
 | `npm run screenshot` | Capture a single screenshot into `screenshots/` |
 | `npm run runner:build` | Rebuild `resources/runner.exe` with Zig |
@@ -103,7 +103,7 @@ The renderer never talks to the operating system directly. It calls the typed br
 | `npm run pack` | Build an unpacked application directory |
 | `npm run dist` | Build the portable Windows executable |
 
-The UI smoke test uses an isolated `QUESTLINE_USER_DATA` profile, adds two games, starts and stops a session, checks the activity log, and exercises both themes. It rewrites the screenshots in `screenshots/` as a side effect.
+The UI smoke test uses an isolated `QUESTLINE_USER_DATA` profile, adds two games, starts and stops a session, checks the activity log, and rewrites the screenshots in `screenshots/` as a side effect.
 
 ### Rebuilding the runner
 

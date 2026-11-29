@@ -21,10 +21,10 @@ const screenshotDirectory = process.env.QUESTLINE_SCREENSHOT_DIR
   ? path.resolve(root, process.env.QUESTLINE_SCREENSHOT_DIR)
   : path.join(root, 'screenshots')
 const screenshots = {
+  palette: path.join(screenshotDirectory, 'questline-search.png'),
   session: path.join(screenshotDirectory, 'questline-session.png'),
   activity: path.join(screenshotDirectory, 'questline-activity.png'),
   settings: path.join(screenshotDirectory, 'questline-settings.png'),
-  light: path.join(screenshotDirectory, 'questline-light.png'),
 }
 const screenshotPath = screenshots.session
 const output = []
@@ -128,12 +128,21 @@ function assert(condition, message) {
   if (!condition) throw new Error(message)
 }
 
-async function capture(name) {
-  await waitFor(
-    `document.querySelectorAll('.toast').length === 0`,
-    'notifications to clear',
-    8_000,
+async function waitForNotificationsToClear() {
+  const deadline = Date.now() + 8_000
+  while (Date.now() < deadline) {
+    if (await evaluate(`document.querySelectorAll('.toast').length === 0`)) return
+    await sleep(200)
+  }
+
+  const toasts = await evaluate(
+    `[...document.querySelectorAll('.toast')].map((node) => node.textContent.trim())`,
   )
+  throw new Error(`Notifications did not clear: ${JSON.stringify(toasts)}`)
+}
+
+async function capture(name) {
+  await waitForNotificationsToClear()
   await evaluate(`document.querySelector('.app-content')?.scrollTo({ top: 0 })`)
 
   if (name === 'settings') {
@@ -154,7 +163,15 @@ async function capture(name) {
   await fs.writeFile(screenshots[name], Buffer.from(screenshot.data, 'base64'))
 }
 
-async function addGame(name) {
+async function addGame(name, withScreenshot = false) {
+  await evaluate(`(() => {
+    document.querySelector('.search-button')?.click()
+    return true
+  })()`)
+  await waitFor(
+    `Boolean(document.querySelector('.search-box input'))`,
+    'the game search palette',
+  )
   await evaluate(`(() => {
     const input = document.querySelector('.search-box input')
     if (!input) return false
@@ -170,6 +187,7 @@ async function addGame(name) {
     `search results for ${name}`,
   )
   await sleep(250)
+  if (withScreenshot) await capture('palette')
   await evaluate(`(() => {
     const input = document.querySelector('.search-box input')
     input.dispatchEvent(new KeyboardEvent('keydown', {
@@ -208,14 +226,15 @@ try {
 
   await cdp.send('Runtime.enable')
   await cdp.send('Page.enable')
-  await waitFor(`Boolean(document.querySelector('.search-box input'))`, 'the quest board')
+  await cdp.send('Page.bringToFront')
+  await waitFor(`Boolean(document.querySelector('.board-page'))`, 'the quest board')
 
   assert(
     (await evaluate(`document.querySelectorAll('.game-row').length`)) === 0,
     'The isolated test profile should start with an empty library.',
   )
 
-  await addGame('fortnite')
+  await addGame('fortnite', true)
   await waitFor(
     `[...document.querySelectorAll('.game-row')].some((node) => node.textContent.includes('Fortnite'))`,
     'Fortnite in the library',
@@ -276,30 +295,7 @@ try {
   await waitFor(`Boolean(document.querySelector('.settings-page'))`, 'the settings page')
   await capture('settings')
 
-  await evaluate(`(() => {
-    const card = [...document.querySelectorAll('.theme-card')]
-      .find((node) => node.textContent.includes('Light'))
-    if (card) card.click()
-    return Boolean(card)
-  })()`)
-  await waitFor(
-    `document.documentElement.dataset.theme === 'light'`,
-    'the light theme to apply',
-  )
-  await capture('light')
-
-  await evaluate(`(() => {
-    const card = [...document.querySelectorAll('.theme-card')]
-      .find((node) => node.textContent.includes('Dark'))
-    if (card) card.click()
-    return Boolean(card)
-  })()`)
-  await waitFor(
-    `document.documentElement.dataset.theme === 'dark'`,
-    'the dark theme to apply',
-  )
-
-  await openPage('Quest board')
+  await openPage('Library')
   await waitFor(`Boolean(document.querySelector('.board-page'))`, 'the quest board again')
   await sleep(600)
 
