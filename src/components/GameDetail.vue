@@ -10,7 +10,6 @@ import {
   gameInstalled,
   gameSession,
   gameIsRunning,
-  openGameFolder,
   pushToast,
   selectedGame,
   startGame,
@@ -159,10 +158,6 @@ async function copyId() {
   }
 }
 
-async function openFolder() {
-  if (game.value) await openGameFolder(game.value.id)
-}
-
 async function confirmRpc() {
   if (!game.value) return
   wantsRpc.value = false
@@ -262,15 +257,6 @@ watch(game, () => {
               :class="{ spin: primaryBusy }"
             />
             {{ primaryLabel }}
-          </button>
-          <button
-            class="btn btn-secondary btn-lg btn-icon"
-            type="button"
-            title="Open game folder"
-            :disabled="!installed"
-            @click="openFolder"
-          >
-            <Icon name="folder" :size="17" />
           </button>
         </div>
 
@@ -708,7 +694,7 @@ watch(game, () => {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 8px 7px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--line);
 }
 
